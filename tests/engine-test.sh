@@ -3014,6 +3014,35 @@ with patch.object(a, "load_catalog", return_value=old_catalog), patch.object(a, 
 shown = {row["id"] for row in json.loads(printed[0])}
 check("list --retired shows it, and the panel's saved listing still leaves it out",
       shown == {"model", "old"} and len(saved) == 1 and {row["id"] for row in saved[0]} == {"model"}, repr((shown, saved)))
+# list prints measured memory on the "This machine:" line, leaving size classes to recommendations.
+rtx2060 = {"vendor": "nvidia", "family": "nvidia-rtx2060-with-design", "unified": False,
+           "vram_gib": 6.0, "memory_gib": 6.0, "vram_class": 8}
+rtx2060_profile = {"platform": "x86", "ram_gib": 15.3, "ram_class": 32, "gpus": [rtx2060]}
+check("machine summary memory formats discrete VRAM and RAM from measured GiB",
+      a.machine_summary_memory(rtx2060_profile, rtx2060) == "6 GB VRAM, 15 GB RAM")
+halo_uma = {"vendor": "amd", "family": "amd-strix-halo", "unified": True,
+            "vram_gib": 64.0, "memory_gib": 120.0}
+halo_uma_profile = {"platform": "x86", "ram_gib": 60.5, "ram_class": 128, "gpus": [halo_uma]}
+check("machine summary memory adds BIOS-carved UMA VRAM on unified AMD APUs",
+      a.machine_summary_memory(halo_uma_profile, halo_uma) == f"{round(60.5 + 64.0)} GB")
+small_cpu_profile = {"platform": "x86", "ram_gib": 15.3, "ram_class": 32, "gpus": []}
+check("machine summary memory formats CPU-only RAM from measured GiB",
+      a.machine_summary_memory(small_cpu_profile, None) == "15 GB")
+rtx2060_best = {"class": [{"gpu": rtx2060["family"], "vram_class": 8, "recipes": ["model"]}]}
+check("recommendation matching still uses vram_class and ram_class",
+      a.match_class(rtx2060_best, rtx2060_profile, rtx2060)["vram_class"] == 8
+      and a.match_class({"class": [{"gpu": "cpu", "ram_class": 32, "recipes": ["model"]}]},
+                        small_cpu_profile, a.cpu_device(small_cpu_profile))["ram_class"] == 32)
+said = []
+summary_catalog = SimpleNamespace(root=str(repo), recipes={}, runtimes={}, best={"class": []})
+with patch.object(a, "load_catalog", return_value=summary_catalog), \
+     patch.object(a, "machine_profile", return_value=rtx2060_profile), \
+     patch.object(a, "running_models", return_value=set()), \
+     patch.object(a, "write_list_cache"), \
+     patch.object(a, "say", side_effect=said.append):
+  a.cmd_list([])
+check("cmd_list prints measured VRAM and RAM on This machine:",
+      said == ["This machine: nvidia-rtx2060-with-design, 6 GB VRAM, 15 GB RAM, x86"], repr(said))
 # Video and music models are recommended beside them the same way, each kind its own use best.
 check("best.toml lists video models of their own", not a.validate_best({"class": [dict(entry, videos=["clip"])]}, {"model": recipe, "clip": clip}))
 check("best.toml lists a class with media models but no text one", not a.validate_best({"class": [dict({k: v for k, v in entry.items() if k != "recipes"}, videos=["clip"])]}, {"model": recipe, "clip": clip}))

@@ -5160,6 +5160,14 @@ def refresh_list_cache(catalog, profile):
   return rows
 
 
+def machine_summary_memory(profile, primary):
+  """Measured memory for the summary line, rather than recommendation size classes."""
+  total_ram_gib = profile["ram_gib"] + sum(_uma_vram_gib(gpu) for gpu in profile.get("gpus", ()))
+  if primary and not primary.get("unified") and primary.get("vram_gib") is not None:
+    return f"{round(primary['vram_gib'])} GB VRAM, {round(total_ram_gib)} GB RAM"
+  return f"{round(total_ram_gib)} GB"
+
+
 def cmd_list(argv):
   parser = argparse.ArgumentParser(prog="omarchy models list")
   parser.add_argument("--json", action="store_true")
@@ -5182,9 +5190,7 @@ def cmd_list(argv):
   except LocalError:
     primary = profile["gpus"][0] if profile["gpus"] else None
   gpu = primary["family"] if primary else "no GPU"
-  mem_desc = (f"{primary['vram_class']} GB VRAM, {profile['ram_class']} GB RAM"
-              if primary and not primary.get("unified") and primary.get("vram_class") is not None
-              else f"{profile['ram_class']} GB")
+  mem_desc = machine_summary_memory(profile, primary)
   paired = f" · linked to {profile['pair']['host']}" if profile.get("pair") else ""
   say(f"This machine: {gpu}, {mem_desc}, {profile['platform']}{paired}")
   for row in rows:
