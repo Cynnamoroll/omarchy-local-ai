@@ -1979,7 +1979,7 @@ check("a full status rewrite keeps the setup's row", listed["models"]["fresh"]["
 # Set up before their recipes named a maker, both models' manifests carry none.
 marked = SimpleNamespace(version="test", best={"class": []}, recipes={"flux": {"vendor": "bfl"}, "plain": {}})
 with patch.object(a, "known_models", return_value=["flux", "plain"]), patch.object(a, "installing_models", return_value=[]), \
-     patch.object(a, "load_model", return_value={}), patch.object(a, "model_record", side_effect=lambda rid, manifest, profile: {"vendor": ""}):
+     patch.object(a, "load_model", return_value={}), patch.object(a, "model_record", side_effect=lambda rid, manifest, profile, catalog=None: {"vendor": ""}):
   vendors = {rid: row["vendor"] for rid, row in a.status_record(marked, profile)["models"].items()}
 check("a model set up before its recipe named a maker shows the catalog's mark", vendors == {"flux": "bfl", "plain": ""}, json.dumps(vendors))
 with patch.object(a, "known_models", return_value=["current"]), patch.object(a, "unit_props", return_value={}), patch.object(a, "free_memory", return_value=(64, 48)):
@@ -3656,7 +3656,7 @@ check("start_needs_gib and _host_ram_need_gib deduct dedicated VRAM only for uni
       and a._host_ram_need_gib(inkling_131k, 0.0, r9700, vk_inkling_rt) == 1
       and a.start_needs_gib(inkling_64k, r9700, vk_inkling_rt) == 4
       and a.start_needs_gib(h3_vk_var, r9700, vk_sdcpp_rt) == 2
-      and a.start_needs_gib(qwen4_131k, r9700, vk_llama_rt) == 0)
+      and a.start_needs_gib(qwen4_131k, r9700, vk_llama_rt) == 1)
 
 r9700_manifest = {
   "schema": 1, "recipe_id": "inkling-2-mini-llamacpp", "runtime_id": "llamacpp-inkling2",
@@ -3812,6 +3812,92 @@ with patch.object(a, "free_memory", return_value=(21.0, 29.9)):
         and a.start_fit(partial_manifest, r9700_profile, real_catalog) == (True, "")
         and a.start_fit(partial_manifest, r9700_profile) == (False, "Not enough memory")
         and a.start_fit(minimal_manifest, r9700_profile) == (False, "Not enough memory"))
+
+# Multilingual CUDA voice runtimes explicitly list nvidia-rtx4090 alongside nvidia-gb10, so they
+# must not deduct peak_gpu_gib from peak_ram_gib on a discrete RTX 4090.
+voice_cuda_rt = real_catalog.runtimes["voice-multilingual-cuda"]
+voice_cjk_cuda_rt = real_catalog.runtimes["voice-multilingual-cjk-cuda"]
+voice_rec_cuda_rt = real_catalog.runtimes["voice-multilingual-cuda-recognition"]
+sv_voice_var = real_catalog.recipes["kb-whisper-small-sv-cuda-voice"]["variant"][0]
+ko_rec_var = real_catalog.recipes["whisper-turbo-ko-cuda-recognition"]["variant"][0]
+check("multilingual CUDA voice runtimes naming nvidia-rtx4090 keep full peak_ram_gib on RTX 4090",
+      a._runtime_has_explicit_discrete(voice_cuda_rt)
+      and a._runtime_has_explicit_discrete(voice_cjk_cuda_rt)
+      and a._runtime_has_explicit_discrete(voice_rec_cuda_rt)
+      and a.variant_ram_gib(sv_voice_var, rtx4090, voice_cuda_rt) == 6
+      and a.start_needs_gib(sv_voice_var, rtx4090, voice_cuda_rt) == 6
+      and a.variant_ram_gib(ko_rec_var, rtx4090, voice_rec_cuda_rt) == 4
+      and a.start_needs_gib(ko_rec_var, rtx4090, voice_rec_cuda_rt) == 4
+      and a.variant_ram_gib({"peak_ram_gib": 6, "peak_gpu_gib": 4}, rtx4090, voice_cjk_cuda_rt) == 6
+      and not a._has_headroom(sv_voice_var, 3.0, 20.0, 0.0, rtx4090, voice_cuda_rt)
+      and a._has_headroom(sv_voice_var, 6.0, 20.0, 0.0, rtx4090, voice_cuda_rt)
+      and not a._has_headroom(ko_rec_var, 2.0, 20.0, 0.0, rtx4090, voice_rec_cuda_rt)
+      and a._has_headroom(ko_rec_var, 4.0, 20.0, 0.0, rtx4090, voice_rec_cuda_rt))
+
+# Equal peak_ram_gib == peak_gpu_gib variants deducted on a discrete GPU keep a positive host-RAM
+# floor (1 GiB, capped at peak_ram_gib), keeping headroom, reclaim, make_room and listing RAM > 0.
+sa3_vk_cat_rt = real_catalog.runtimes["stable-audio-3-vulkan"]
+sa3_vk_cat_var = real_catalog.recipes["stable-audio-3-medium-vulkan"]["variant"][0]
+r9700_exp_rows = {row["id"]: row for row in a.recipe_listing(real_catalog, r9700_profile, experimental=True)}
+with patch.object(a, "free_memory", return_value=(21.0, 29.9)), \
+     patch.object(a, "reclaim_page_cache") as reclaim_eq_mock:
+  check("equal-peak deducted variants keep a positive host-RAM floor across headroom, reclaim and listing",
+        a.variant_ram_gib(qwen4_131k, r9700, vk_llama_rt) == 1
+        and a.variant_ram_gib(sa3_vk_cat_var, r9700, sa3_vk_cat_rt) == 1
+        and a.variant_ram_gib({"peak_ram_gib": 0.5, "peak_gpu_gib": 0.5}, r9700, vk_llama_rt) == 0.5
+        and not a._has_headroom(qwen4_131k, 0.5, 29.9, 0.0, r9700, vk_llama_rt)
+        and a._has_headroom(qwen4_131k, 1.0, 29.9, 0.0, r9700, vk_llama_rt)
+        and a.check_headroom(qwen4_131k, r9700, vk_llama_rt) == (21.0, 29.9)
+        and reclaim_eq_mock.call_args.args == (1.0,)
+        and r9700_exp_rows["stable-audio-3-medium-vulkan"]["available"]
+        and r9700_exp_rows["stable-audio-3-medium-vulkan"]["ram_gib"] == 1
+        and r9700_exp_rows["stable-audio-3-medium-vulkan"]["memory_gib"] == 4)
+with patch.object(a, "free_memory", return_value=(0.5, 29.9)), \
+     patch.object(a, "known_models", return_value=["ram_holder"]), \
+     patch.object(a, "unit_props", return_value={"ActiveState": "active", "ControlGroup": "/ram_holder"}), \
+     patch.object(a, "load_model", return_value={"gpu": "amd-gfx1201", "variant": {"peak_gpu_gib": 0}}), \
+     patch.object(a, "held_bytes", return_value=2 * 2**30), \
+     patch.object(a, "drm_held_vram_bytes", return_value=0), \
+     patch.object(a, "stop_unit") as stop_eq_mock, \
+     patch.object(a, "evict_idle_weights"):
+  check("make_room still frees host RAM for equal-peak deducted variants when free host RAM is below floor",
+        a.make_room(qwen4_131k, r9700, r9700_profile, keep="qwen4-35b-a3b-llamacpp", runtime=vk_llama_rt)
+        and [c.args[0] for c in stop_eq_mock.call_args_list] == ["ram_holder"])
+
+# On a discrete GPU, pick_variant does not fall through from an explicit discrete variant to a
+# unified-measured variant at the same ctx, while discrete-only offload fallbacks stay eligible.
+r9700_10g = {"platform": "x86", "ram_gib": 10.0, "ram_class": 16, "gpus": [r9700]}
+vk_acestep_rt = real_catalog.runtimes["acestep"]
+rtx_12g = dict(rtx4090, vram_gib=12.0, memory_gib=12.0, max_memory_gib=12.0, vram_class=12)
+rtx_16g_bw = dict(rtx5090_lap, vram_gib=16.0, memory_gib=16.0, max_memory_gib=16.0, vram_class=16)
+check("pick_variant on a discrete GPU does not fall through to unified variants when a discrete variant exists at the same ctx",
+      a.pick_variant(real_catalog.recipes["flux2-klein-4b-sdcpp"], r9700_10g, r9700, runtime=vk_sdcpp_rt)[0] is None
+      and a.pick_variant(real_catalog.recipes["z-image-turbo-sdcpp"], r9700_10g, r9700, runtime=vk_sdcpp_rt)[0] is None
+      and a.pick_variant(real_catalog.recipes["ace-step-1.5-turbo-acestep"], r9700_10g, r9700, runtime=vk_acestep_rt)[0] is None
+      and a.pick_variant(real_catalog.recipes["z-image-turbo-sdcpp-cuda-x86"],
+                         {"platform": "x86", "ram_gib": 24.0, "ram_class": 32, "gpus": [rtx_12g]}, rtx_12g, runtime=cuda_sdcpp_rt)[0] == z_cuda_offload
+      and a.pick_variant(real_catalog.recipes["inkling-2-mini-basalt-cuda-x86"],
+                         {"platform": "x86", "ram_gib": 48.0, "ram_class": 48, "gpus": [rtx_16g_bw]}, rtx_16g_bw, runtime=cuda_basalt_rt)[0]["peak_gpu_gib"] == 14.5)
+
+# status_record() and model_record() forward catalog to start_fit() so partial manifests without
+# embedded runtime.gpus still resolve their runtime and report fits accurately.
+partial_disk_manifest = {
+  "schema": 1, "recipe_id": "inkling-2-mini-llamacpp", "runtime_id": "llamacpp-inkling2",
+  "gpu": "amd-gfx1201", "variant": inkling_131k, "recipe": inkling_recipe,
+  "runtime": {}, "image": vk_inkling_rt["image"], "files": [], "roles": {"model": "m.gguf"}, "fileset": "a" * 16,
+}
+with patch.object(a, "free_memory", return_value=(21.0, 29.9)), \
+     patch.object(a, "unit_props", return_value={"ActiveState": "inactive"}), \
+     patch.object(a, "known_models", return_value=["inkling-2-mini-llamacpp"]), \
+     patch.object(a, "installing_models", return_value=[]), \
+     patch.object(a, "load_model", return_value=partial_disk_manifest), \
+     patch.object(a, "updating", return_value=False):
+  mr_row = a.model_record("inkling-2-mini-llamacpp", partial_disk_manifest, r9700_profile, catalog=real_catalog)
+  sr = a.status_record(real_catalog, r9700_profile)
+check("model_record and status_record forward catalog to start_fit for partial manifests",
+      mr_row["fits"] is True
+      and sr["models"]["inkling-2-mini-llamacpp"]["fits"] is True,
+      repr((mr_row["fits"], sr["models"]["inkling-2-mini-llamacpp"]["fits"])))
 
 # Every image that puts Caddy in front of a server runs under a read-only root without TLS:
 # its Caddyfile must turn off admin, auto HTTPS, config persistence and storage cleaning, or

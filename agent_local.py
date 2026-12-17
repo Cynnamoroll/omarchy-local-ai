@@ -631,20 +631,32 @@ UNIFIED_GPU_CLASSES = (
   | frozenset(PAIR_FAMILIES.values())
   | INTEL_UNIFIED_FAMILIES
 )
+# Minimum host RAM reserved on a discrete GPU when deducting unified GPU memory from peak_ram_gib.
+DISCRETE_MIN_HOST_RAM_GIB = 1
+
+
+def _gpu_entry_is_unified(entry):
+  return (
+    gpu_class(entry) in UNIFIED_GPU_CLASSES
+    or (isinstance(entry, str) and entry.startswith("amd-") and entry[4:] in AMD_APU_GFX)
+  )
+
+
+def _runtime_has_explicit_discrete(runtime):
+  """Whether a runtime explicitly targets a discrete GPU class (such as `nvidia-discrete` or
+  `nvidia-rtx4090`), as opposed to vendor-wide shared entries like `amd` / `intel`."""
+  for entry in (runtime or {}).get("gpus", []):
+    if entry in VENDORS or entry == "cpu" or _gpu_entry_is_unified(entry):
+      continue
+    return True
+  return False
 
 
 def runtime_supports_unified(runtime):
   """Whether a runtime can run on a unified-memory GPU, as opposed to a discrete-only or CPU-only
-  runtime. Variants with peak_ram_gib >= peak_gpu_gib on such a runtime are measured on unified
-  memory, so their peak_ram_gib includes peak_gpu_gib rather than host RAM alone."""
+  runtime."""
   for entry in (runtime or {}).get("gpus", []):
-    if entry in VENDORS:
-      return True
-    if entry in ("cpu", "nvidia-discrete"):
-      continue
-    if gpu_class(entry) in UNIFIED_GPU_CLASSES:
-      return True
-    if entry.startswith("amd-") and entry[4:] in AMD_APU_GFX:
+    if entry in VENDORS or _gpu_entry_is_unified(entry):
       return True
   return False
 
@@ -670,7 +682,9 @@ def _discrete_vram_gib(gpu):
 
 def _unified_measured_on_discrete(variant, gpu, runtime):
   """Whether `variant`'s peak_ram_gib includes peak_gpu_gib (measured on unified memory) even
-  though it is running on a discrete GPU with dedicated VRAM."""
+  though it is running on a discrete GPU with dedicated VRAM. Runtimes that explicitly name a
+  discrete GPU class (e.g. `nvidia-discrete` or `nvidia-rtx4090` alongside `nvidia-gb10`) are
+  measured for discrete cards directly and do not deduct peak_gpu_gib."""
   return (
     bool(variant)
     and bool(gpu)
@@ -678,19 +692,23 @@ def _unified_measured_on_discrete(variant, gpu, runtime):
     and variant.get("peak_gpu_gib", 0) > 0
     and not discrete_variant(variant)
     and runtime_supports_unified(runtime)
+    and not _runtime_has_explicit_discrete(runtime)
   )
 
 
 def variant_ram_gib(variant, gpu=None, runtime=None):
   """System RAM `variant` needs on `gpu` under `runtime`.
-  On unified GPUs, CPU, discrete-only runtimes (including CPU-offload recipes), and discrete-sized
-  variants (peak_ram_gib < peak_gpu_gib), peak_ram_gib is already the system RAM needed.
-  On a discrete GPU running a unified-measured variant on a shared runtime, the VRAM-resident part
-  of peak_gpu_gib (up to dedicated vram_gib) lives in VRAM rather than system RAM, leaving host
-  overhead plus any GTT spill beyond dedicated VRAM."""
+  On unified GPUs, CPU, discrete-only runtimes (including CPU-offload recipes), runtimes naming
+  explicit discrete GPU targets, and discrete-sized variants (peak_ram_gib < peak_gpu_gib),
+  peak_ram_gib is already the system RAM needed.
+  On a discrete GPU running a unified-measured variant on a vendor-wide shared runtime, the
+  VRAM-resident part of peak_gpu_gib (up to dedicated vram_gib) lives in VRAM rather than system
+  RAM, leaving host overhead (at least DISCRETE_MIN_HOST_RAM_GIB, capped at peak_ram_gib) plus
+  any GTT spill beyond dedicated VRAM."""
   if _unified_measured_on_discrete(variant, gpu, runtime):
     in_vram = min(variant["peak_gpu_gib"], max(0, _discrete_vram_gib(gpu)))
-    need = max(0, variant["peak_ram_gib"] - in_vram)
+    floor = min(variant["peak_ram_gib"], DISCRETE_MIN_HOST_RAM_GIB)
+    need = max(floor, variant["peak_ram_gib"] - in_vram)
     return round(need, 2) if isinstance(need, float) else need
   return variant["peak_ram_gib"]
 
@@ -1851,13 +1869,27 @@ def ordered_variants(recipe, gpu):
                 key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
 
 
+def candidate_variants(recipe, gpu, runtime=None):
+  """Variants ordered best-first for `gpu`, omitting unified-measured variants at any context
+  where the recipe already defines an explicit discrete variant on a discrete GPU."""
+  variants = ordered_variants(recipe, gpu)
+  if discrete_gpu(gpu):
+    discrete_ctxs = {v.get("ctx") for v in variants if discrete_variant(v)}
+    if discrete_ctxs:
+      variants = [
+        v for v in variants
+        if not (v.get("ctx") in discrete_ctxs and _unified_measured_on_discrete(v, gpu, runtime))
+      ]
+  return variants
+
+
 def pick_variant(recipe, profile, gpu, ctx=None, runtime=None):
   # The largest context first, and at the same context the larger setup (more streams, a bigger
   # prompt cache) where it fits, so a smaller machine falls back to the variant sized for it.
   # An image model's variants have no context and go by memory alone. On a discrete GPU a variant
   # sized for its VRAM comes first at the same context: one sized for unified memory counts the
   # GPU's share as RAM, which a card's weights don't take.
-  variants = ordered_variants(recipe, gpu)
+  variants = candidate_variants(recipe, gpu, runtime)
   if ctx:
     variants = [v for v in variants if v.get("ctx") == ctx]
     if not variants:
@@ -1901,7 +1933,7 @@ def roomy_variant(recipe, variant, profile, gpu, runtime=None):
   room = free_memory(gpu)[1] + local_held_vram_gib(gpu)
   if variant["peak_gpu_gib"] <= room:
     return variant
-  for other in ordered_variants(recipe, gpu):
+  for other in candidate_variants(recipe, gpu, runtime):
     if (other is not variant and other.get("ctx") == variant.get("ctx") and 0 < other["peak_gpu_gib"] <= room
         and fits(other, profile, gpu, runtime=runtime)[0]):
       return other
@@ -3910,7 +3942,7 @@ def voice_variant(recipe, variant, profile, gpu, ctx, runtime=None):
   """Choose the largest setup that fits beside existing workloads."""
   available, gpu_free = free_memory(gpu)
   uma_free = _uma_vram_free_gib(gpu)
-  for candidate in ordered_variants(recipe, gpu):
+  for candidate in candidate_variants(recipe, gpu, runtime):
     if ((not ctx or candidate.get("ctx") == ctx) and fits(candidate, profile, gpu, runtime=runtime)[0]
         and candidate["peak_gpu_gib"] <= gpu["memory_gib"]
         and _has_headroom(candidate, available, gpu_free, uma_free, gpu, runtime)):
@@ -5361,7 +5393,7 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     model["max_seconds"] = clip_seconds(recipe["video"], manifest["variant"]["peak_gpu_gib"], room)
 
 
-def model_record(rid, manifest, profile):
+def model_record(rid, manifest, profile, catalog=None):
   props = unit_props(rid, "ActiveState", "SubState", "Result", "InactiveExitTimestamp", "ActiveExitTimestamp", "StateChangeTimestamp")
   unit = props.get("ActiveState", "inactive") or "inactive"
   # A removal in progress outranks the unit's own state, which passes
@@ -5381,7 +5413,7 @@ def model_record(rid, manifest, profile):
       "ram_used_gib": memory_used_gib(manifest),
       **({"gpu_used_gib": gpu_used} if gpu_used is not None else {}),
     }
-  fits, fit_reason = (True, "") if unit in ("active", "activating", "deactivating", "removing") else start_fit(manifest, profile)
+  fits, fit_reason = (True, "") if unit in ("active", "activating", "deactivating", "removing") else start_fit(manifest, profile, catalog=catalog)
   error = _read(error_path(rid))
   # A memory refusal isn't a failure to show: play is greyed out with its
   # reason before a start is even tried.
@@ -5607,7 +5639,7 @@ def updating(rid):
 
 
 def status_record(catalog, profile):
-  models = {rid: model_record(rid, load_model(rid), profile) for rid in known_models()}
+  models = {rid: model_record(rid, load_model(rid), profile, catalog=catalog) for rid in known_models()}
   # A model runs as the recipe it was set up from, but its maker's mark
   # follows the catalog, so a recipe that gains a vendor marks the models
   # already set up from it.
@@ -5677,7 +5709,7 @@ def write_status(catalog, profile, transitions=None, pending=None, publish=True)
     now = int(time.time() * 1000)
     for rid, manifest in (pending or {}).items():
       previous = load_model(rid) or {}
-      record["models"][rid] = model_record(rid, {**manifest, "observed": previous.get("observed")}, profile)
+      record["models"][rid] = model_record(rid, {**manifest, "observed": previous.get("observed")}, profile, catalog=catalog)
       # The setup being started is the catalog's, and an update stays one while it loads.
       record["models"][rid].update(update_fields(rid, manifest, catalog, profile))
     for rid, unit in (transitions or {}).items():
