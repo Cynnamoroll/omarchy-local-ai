@@ -623,6 +623,78 @@ def discrete_variant(variant):
   return variant["peak_ram_gib"] < variant["peak_gpu_gib"]
 
 
+# Integrated Intel GPUs named in INTEL_FAMILIES (unlike discrete cards such as intel-arc-b580).
+INTEL_UNIFIED_FAMILIES = frozenset({"intel-arc-b390", "intel-arc-140v"})
+UNIFIED_GPU_CLASSES = (
+  frozenset(GFX_FAMILIES.values())
+  | frozenset(NVIDIA_UNIFIED_FAMILIES.values())
+  | frozenset(PAIR_FAMILIES.values())
+  | INTEL_UNIFIED_FAMILIES
+)
+
+
+def runtime_supports_unified(runtime):
+  """Whether a runtime can run on a unified-memory GPU, as opposed to a discrete-only or CPU-only
+  runtime. Variants with peak_ram_gib >= peak_gpu_gib on such a runtime are measured on unified
+  memory, so their peak_ram_gib includes peak_gpu_gib rather than host RAM alone."""
+  for entry in (runtime or {}).get("gpus", []):
+    if entry in VENDORS:
+      return True
+    if entry in ("cpu", "nvidia-discrete"):
+      continue
+    if gpu_class(entry) in UNIFIED_GPU_CLASSES:
+      return True
+    if entry.startswith("amd-") and entry[4:] in AMD_APU_GFX:
+      return True
+  return False
+
+
+def manifest_runtime(manifest, catalog=None):
+  """The runtime definition for a saved manifest: its embedded runtime table when present,
+  else looked up from `catalog` by runtime_id so partial manifests still resolve."""
+  runtime = (manifest or {}).get("runtime")
+  if isinstance(runtime, dict) and runtime.get("gpus"):
+    return runtime
+  rid = (manifest or {}).get("runtime_id") or ((manifest or {}).get("recipe") or {}).get("runtime")
+  if catalog is not None and isinstance(rid, str):
+    found = (getattr(catalog, "runtimes", None) or {}).get(rid)
+    if isinstance(found, dict):
+      return found
+  return runtime if isinstance(runtime, dict) else None
+
+
+def _discrete_vram_gib(gpu):
+  vram = gpu.get("vram_gib")
+  return gpu.get("memory_gib", 0) if vram is None else vram
+
+
+def _unified_measured_on_discrete(variant, gpu, runtime):
+  """Whether `variant`'s peak_ram_gib includes peak_gpu_gib (measured on unified memory) even
+  though it is running on a discrete GPU with dedicated VRAM."""
+  return (
+    bool(variant)
+    and bool(gpu)
+    and discrete_gpu(gpu)
+    and variant.get("peak_gpu_gib", 0) > 0
+    and not discrete_variant(variant)
+    and runtime_supports_unified(runtime)
+  )
+
+
+def variant_ram_gib(variant, gpu=None, runtime=None):
+  """System RAM `variant` needs on `gpu` under `runtime`.
+  On unified GPUs, CPU, discrete-only runtimes (including CPU-offload recipes), and discrete-sized
+  variants (peak_ram_gib < peak_gpu_gib), peak_ram_gib is already the system RAM needed.
+  On a discrete GPU running a unified-measured variant on a shared runtime, the VRAM-resident part
+  of peak_gpu_gib (up to dedicated vram_gib) lives in VRAM rather than system RAM, leaving host
+  overhead plus any GTT spill beyond dedicated VRAM."""
+  if _unified_measured_on_discrete(variant, gpu, runtime):
+    in_vram = min(variant["peak_gpu_gib"], max(0, _discrete_vram_gib(gpu)))
+    need = max(0, variant["peak_ram_gib"] - in_vram)
+    return round(need, 2) if isinstance(need, float) else need
+  return variant["peak_ram_gib"]
+
+
 def gpu_memory_class(profile, gpu):
   if not gpu.get("unified") and gpu.get("vram_class") is not None:
     return ("vram_class", gpu["vram_class"])
@@ -795,7 +867,7 @@ def recipe_gpu(profile, recipe, family=None, runtime=None, ctx=None):
       fitting = []
       for gpu in matches:
         try:
-          if pick_variant(recipe, profile, gpu, ctx)[0] is not None:
+          if pick_variant(recipe, profile, gpu, ctx, runtime=runtime)[0] is not None:
             fitting.append(gpu)
         except LocalError:
           pass
@@ -1749,7 +1821,7 @@ def runtime_supports(runtime, gpu):
   return matched and compute_cap_supported(runtime, gpu)
 
 
-def fits(variant, profile, gpu):
+def fits(variant, profile, gpu, runtime=None):
   """Static fit of a variant on this machine: (ok, reason)."""
   # Judged by the most the GPU can be given: use raises a cap that's lower.
   ceiling = gpu.get("max_memory_gib", gpu["memory_gib"])
@@ -1763,8 +1835,9 @@ def fits(variant, profile, gpu):
   # The firmware reservation belongs to the laptop platform.
   if profile.get("platform") == "aarch64-n1x" and gpu.get("unified") and gpu_class(gpu["family"]) == "nvidia-gb10":
     reserve = variant.get("n1x_desktop_reserve_gib", RESERVE_GIB)
-  if variant["peak_ram_gib"] + reserve > total_ram:
-    return False, f"needs {variant['peak_ram_gib']:g} GiB RAM plus {reserve:g} GiB for the desktop, this machine has {total_ram:.1f}"
+  ram_need = variant_ram_gib(variant, gpu, runtime)
+  if ram_need + reserve > total_ram:
+    return False, f"needs {ram_need:g} GiB RAM plus {reserve:g} GiB for the desktop, this machine has {total_ram:.1f}"
   if uma > 0:
     host_ram = max(0, variant["peak_ram_gib"] - max(0, variant["peak_gpu_gib"]))
     if host_ram + RESERVE_GIB > profile["ram_gib"]:
@@ -1778,7 +1851,7 @@ def ordered_variants(recipe, gpu):
                 key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
 
 
-def pick_variant(recipe, profile, gpu, ctx=None):
+def pick_variant(recipe, profile, gpu, ctx=None, runtime=None):
   # The largest context first, and at the same context the larger setup (more streams, a bigger
   # prompt cache) where it fits, so a smaller machine falls back to the variant sized for it.
   # An image model's variants have no context and go by memory alone. On a discrete GPU a variant
@@ -1791,7 +1864,7 @@ def pick_variant(recipe, profile, gpu, ctx=None):
       raise LocalError(f"No measured variant with ctx {ctx} (have: {', '.join(str(v['ctx']) for v in recipe.get('variant', []) if v.get('ctx')) or 'none'})")
   reasons = []
   for variant in variants:
-    ok, reason = fits(variant, profile, gpu)
+    ok, reason = fits(variant, profile, gpu, runtime=runtime)
     if ok:
       return variant, ""
     reasons.append(reason)
@@ -1804,7 +1877,7 @@ def compatibility(catalog, rid, profile, gpu, ctx=None):
   # Whether it works here and whether it fits: measurements decide only what best.toml recommends.
   if not runtime_supports(runtime, gpu):
     return None, f"runtime {recipe.get('runtime')} can't run on {gpu['family']}"
-  return pick_variant(recipe, profile, gpu, ctx)
+  return pick_variant(recipe, profile, gpu, ctx, runtime=runtime)
 
 
 def local_held_vram_gib(gpu):
@@ -1817,7 +1890,7 @@ def local_held_vram_gib(gpu):
   return gib(held)
 
 
-def roomy_variant(recipe, variant, profile, gpu):
+def roomy_variant(recipe, variant, profile, gpu, runtime=None):
   """The variant to set up on a discrete card that something besides local models shares, such
   as the desktop it drives. Fit goes by the card's size, so the largest variant can fit a card
   and never what the desktop leaves of it: a 15 GiB variant on a 16 GB card whose desktop holds
@@ -1830,7 +1903,7 @@ def roomy_variant(recipe, variant, profile, gpu):
     return variant
   for other in ordered_variants(recipe, gpu):
     if (other is not variant and other.get("ctx") == variant.get("ctx") and 0 < other["peak_gpu_gib"] <= room
-        and fits(other, profile, gpu)[0]):
+        and fits(other, profile, gpu, runtime=runtime)[0]):
       return other
   return variant
 
@@ -2013,7 +2086,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
       # What the card shows: the measured footprint (VRAM on discrete GPUs, RAM on unified/CPU),
       # host RAM needed, context and speed at a long prompt on this chip.
       "memory_gib": variant["peak_gpu_gib"] if discrete_vram else variant_memory_gib(variant),
-      "ram_gib": variant["peak_ram_gib"] if variant else None,
+      "ram_gib": variant_ram_gib(variant, own, runtime) if variant else None,
       "memory_kind": ("vram" if discrete_vram else "ram") if variant else None,
       # What its setup downloads, when the recipe says.
       "download_gib": recipe.get("download_gib"),
@@ -3579,18 +3652,18 @@ def _uma_vram_free_gib(gpu, vram_used=None):
   return max(0.0, gib(total - used) if total > 0 else uma - gib(used))
 
 
-def _host_ram_need_gib(variant, uma_free_gib):
+def _host_ram_need_gib(variant, uma_free_gib, gpu=None, runtime=None):
   """Linux host RAM needed to start `variant`, given `uma_free_gib` of free BIOS UMA VRAM.
   At most min(peak_gpu_gib, uma_free_gib) can land in UMA VRAM; host-only allocations plus
   any GPU spillover into GTT must come from Linux host RAM."""
   gpu_in_uma = min(max(0.0, variant["peak_gpu_gib"]), max(0.0, uma_free_gib))
-  return max(0.0, start_needs_gib(variant) - gpu_in_uma)
+  return max(0.0, start_needs_gib(variant, gpu, runtime) - gpu_in_uma)
 
 
-def _has_headroom(variant, available, gpu_free, uma_free=0.0):
-  if available < start_needs_gib(variant):
+def _has_headroom(variant, available, gpu_free, uma_free=0.0, gpu=None, runtime=None):
+  if available < start_needs_gib(variant, gpu, runtime):
     return False
-  if uma_free > 0 and available - uma_free < _host_ram_need_gib(variant, uma_free):
+  if uma_free > 0 and available - uma_free < _host_ram_need_gib(variant, uma_free, gpu, runtime):
     return False
   return variant["peak_gpu_gib"] <= 0 or gpu_free >= variant["peak_gpu_gib"]
 
@@ -3674,12 +3747,13 @@ def evict_idle_weights(keep=()):
       scope["drop_cache"](os.path.join(data_dir(), "models", rid), ".rank")
 
 
-def start_needs_gib(variant):
+def start_needs_gib(variant, gpu=None, runtime=None):
   """The RAM free a model needs to start. Fit already keeps RESERVE_GIB of the machine's RAM for
   the desktop, and what the desktop holds now is not free, so start counts the reserve no second
   time: a 64 GB Strix Halo whose desktop holds 13 GiB has 48.6 free, short of 42 + 8 but with room
-  for the model's 42."""
-  return variant["peak_ram_gib"]
+  for the model's 42. On a discrete GPU running a unified-measured variant on a shared runtime,
+  VRAM-resident GPU memory does not come out of host RAM."""
+  return variant_ram_gib(variant, gpu, runtime)
 
 
 def reclaim_page_cache(need_gib):
@@ -3720,7 +3794,7 @@ def _pick_to_stop(holders, gap):
   return chosen
 
 
-def make_room(variant, gpu, profile, keep):
+def make_room(variant, gpu, profile, keep, runtime=None):
   """Stop running models as needed so `variant` has enough free RAM and GPU memory to start."""
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     raise gpu_short_error(variant, gpu)
@@ -3731,9 +3805,9 @@ def make_room(variant, gpu, profile, keep):
     peer_gap = max(0.0, variant["peak_ram_gib"] + RESERVE_GIB - peer_avail)
   available, gpu_free = free_memory(gpu)
   uma_free = _uma_vram_free_gib(gpu)
-  ram_gap = max(0.0, start_needs_gib(variant) - available)
+  ram_gap = max(0.0, start_needs_gib(variant, gpu, runtime) - available)
   if uma_free > 0:
-    ram_gap = max(ram_gap, _host_ram_need_gib(variant, uma_free) - (available - uma_free))
+    ram_gap = max(ram_gap, _host_ram_need_gib(variant, uma_free, gpu, runtime) - (available - uma_free))
   gpu_gap = max(0.0, variant["peak_gpu_gib"] - gpu_free) if variant["peak_gpu_gib"] > 0 else 0.0
   if ram_gap <= 0 and gpu_gap <= 0 and peer_gap <= 0:
     return False
@@ -3793,7 +3867,7 @@ def make_room(variant, gpu, profile, keep):
   return bool(to_stop)
 
 
-def check_headroom(variant, gpu):
+def check_headroom(variant, gpu, runtime=None):
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     raise gpu_short_error(variant, gpu)
   if gpu.get("nodes") == 2:
@@ -3802,19 +3876,23 @@ def check_headroom(variant, gpu):
   for _ in range(15):
     available, gpu_free = free_memory(gpu)
     uma_free = _uma_vram_free_gib(gpu)
-    if _has_headroom(variant, available, gpu_free, uma_free):
-      reclaim_page_cache(_host_ram_need_gib(variant, uma_free))
+    if _has_headroom(variant, available, gpu_free, uma_free, gpu, runtime):
+      reclaim_page_cache(_host_ram_need_gib(variant, uma_free, gpu, runtime))
       return free_memory(gpu)
     time.sleep(1)
   running = [rid for rid in known_models() if unit_active(rid)]
   names = [(load_model(rid) or {}).get("recipe", {}).get("name", rid) for rid in running]
-  need = start_needs_gib(variant)
-  host_need = _host_ram_need_gib(variant, uma_free)
+  need = start_needs_gib(variant, gpu, runtime)
+  host_need = _host_ram_need_gib(variant, uma_free, gpu, runtime)
   host_available = available - uma_free
   if uma_free > 0 and available >= need and host_available < host_need:
     short = f"{NOT_ENOUGH_MEMORY} (needs {host_need:g} GiB host RAM)"
     headline = (f"Not enough free host RAM right now: the model needs {host_need:g} GiB host RAM "
                 f"outside UMA VRAM; {host_available:.1f} GiB host RAM is free.\n")
+  elif variant["peak_gpu_gib"] > 0 and available >= need and gpu_free < variant["peak_gpu_gib"]:
+    short = f"{NOT_ENOUGH_MEMORY} (needs {variant['peak_gpu_gib']:g} GiB GPU memory)"
+    headline = (f"Not enough free GPU memory right now: the model needs {variant['peak_gpu_gib']:g} GiB GPU-addressable "
+                f"({need:g} GiB RAM); {gpu_free:.1f} GiB GPU and {available:.1f} GiB RAM are free.\n")
   else:
     short = f"{NOT_ENOUGH_MEMORY} (needs {need:g} GiB)"
     gpu_detail = (f" and {variant['peak_gpu_gib']:g} GiB GPU-addressable; {available:.1f} GiB RAM and {gpu_free:.1f} GiB GPU are free.\n"
@@ -3828,27 +3906,27 @@ def check_headroom(variant, gpu):
   )
 
 
-def voice_variant(recipe, variant, profile, gpu, ctx):
+def voice_variant(recipe, variant, profile, gpu, ctx, runtime=None):
   """Choose the largest setup that fits beside existing workloads."""
   available, gpu_free = free_memory(gpu)
   uma_free = _uma_vram_free_gib(gpu)
   for candidate in ordered_variants(recipe, gpu):
-    if ((not ctx or candidate.get("ctx") == ctx) and fits(candidate, profile, gpu)[0]
+    if ((not ctx or candidate.get("ctx") == ctx) and fits(candidate, profile, gpu, runtime=runtime)[0]
         and candidate["peak_gpu_gib"] <= gpu["memory_gib"]
-        and _has_headroom(candidate, available, gpu_free, uma_free)):
+        and _has_headroom(candidate, available, gpu_free, uma_free, gpu, runtime)):
       return candidate
   return variant
 
 
-def admit_voice_variant(recipe, variant, profile, gpu, ctx):
-  choice = voice_variant(recipe, variant, profile, gpu, ctx)
+def admit_voice_variant(recipe, variant, profile, gpu, ctx, runtime=None):
+  choice = voice_variant(recipe, variant, profile, gpu, ctx, runtime=runtime)
   try:
-    return choice, check_headroom(choice, gpu)
+    return choice, check_headroom(choice, gpu, runtime=runtime)
   except LocalError:
-    ready = voice_variant(recipe, variant, profile, gpu, ctx)
+    ready = voice_variant(recipe, variant, profile, gpu, ctx, runtime=runtime)
     if ready is choice:
       raise
-    return ready, check_headroom(ready, gpu)
+    return ready, check_headroom(ready, gpu, runtime=runtime)
 
 
 # ---------------------------------------------------------------- ranks on two machines
@@ -4824,7 +4902,7 @@ def activate(manifest, recipe, runtime, gpu, key, catalog, profile, replace_runn
   setting_up = replace_running
   try:
     evict_idle_weights(keep=[rid])
-    before_ram, before_gpu = check_headroom(manifest["variant"], gpu)
+    before_ram, before_gpu = check_headroom(manifest["variant"], gpu, runtime=runtime)
     before_peer = peer_free_gib(manifest)
     if not replace_running:
       require_idle_voice_unit(rid)
@@ -4920,7 +4998,8 @@ def cmd_use(argv):
       say(f"{rid} is experimental: kept for trying, and not recommended for any machine")
     elif recipe.get("retired"):
       say(f"{rid} is retired: no longer offered or recommended, and kept so a setup of it keeps working")
-  roomy = variant if args.for_voice else roomy_variant(catalog.recipes[rid], variant, profile, gpu)
+  use_runtime = catalog.runtimes.get(catalog.recipes[rid].get("runtime"))
+  roomy = variant if args.for_voice else roomy_variant(catalog.recipes[rid], variant, profile, gpu, use_runtime)
   if roomy is not variant:
     say(f"Its largest setup needs {variant['peak_gpu_gib']:g} GiB of the GPU's memory, more than what else uses the card leaves: "
         f"setting up the one sized for {roomy['peak_gpu_gib']:g} GiB")
@@ -4950,7 +5029,7 @@ def cmd_use(argv):
         if load_model(rid) is not None:
           return _start(argparse.Namespace(recipe=rid, voice_requested_ms=args.voice_requested_ms), catalog, profile)
         require_idle_voice_unit(rid)
-        variant, _ = admit_voice_variant(catalog.recipes[rid], variant, profile, gpu, args.ctx)
+        variant, _ = admit_voice_variant(catalog.recipes[rid], variant, profile, gpu, args.ctx, runtime=use_runtime)
         require_idle_voice_unit(rid)
         owner = (load_installing(rid) or {}).get("pid")
         if isinstance(owner, int) and owner != os.getpid() and os.path.exists(f"/proc/{owner}"):
@@ -5110,7 +5189,7 @@ def _use_setup(rid, variant, args, catalog, profile, gpu, fresh, measured_load=N
   # the setup is kept, stopped, and starts later from the panel's play.
   if not unit_active(rid) and load_model(rid) is None:
     try:
-      check_headroom(variant, gpu)
+      check_headroom(variant, gpu, runtime=runtime)
     except LocalError as error:
       if for_voice:
         require_idle_voice_unit(rid)
@@ -5202,7 +5281,7 @@ def _unix_ms(value):
   return int(value) * 1000 if value.isdigit() else None
 
 
-def start_fit(manifest, profile):
+def start_fit(manifest, profile, catalog=None):
   """Whether a stopped model fits in the memory free right now: (fits, reason).
   Rewritten with every start and stop, the moments free memory changes."""
   variant = manifest["variant"]
@@ -5213,7 +5292,8 @@ def start_fit(manifest, profile):
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > gpu["memory_gib"]:
     return False, gpu_short_error(variant, gpu).short
   available, gpu_free = free_memory(gpu)
-  if _has_headroom(variant, available, gpu_free, _uma_vram_free_gib(gpu)):
+  runtime = manifest_runtime(manifest, catalog)
+  if _has_headroom(variant, available, gpu_free, _uma_vram_free_gib(gpu), gpu, runtime):
     return True, ""
   return False, "Not enough memory"
 
@@ -5253,7 +5333,11 @@ def add_clip_lengths(record, catalog, profile, pending=None):
     manifest = manifest_of(rid) if loaded else None
     found = gpu_of(manifest) if manifest else None
     if found:
-      holding[rid] = (found[1], manifest["variant"]["peak_gpu_gib"], manifest["variant"]["peak_ram_gib"])
+      holding[rid] = (
+        found[1],
+        manifest["variant"]["peak_gpu_gib"],
+        variant_ram_gib(manifest["variant"], found[0], manifest_runtime(manifest, catalog)),
+      )
   for rid, model in record["models"].items():
     recipe = catalog.recipes.get(rid) or {}
     manifest = manifest_of(rid)
@@ -6026,13 +6110,14 @@ def _start(args, catalog, profile):
   write_status(catalog, profile, {rid: "activating"})
   evict_idle_weights(keep=[rid])
   variant = manifest["variant"]
+  runtime = manifest_runtime(manifest, catalog)
   try:
     if voice_requested_ms is not None:
-      variant, (before_ram, before_gpu) = admit_voice_variant(manifest["recipe"], variant, profile, gpu, variant.get("ctx"))
+      variant, (before_ram, before_gpu) = admit_voice_variant(manifest["recipe"], variant, profile, gpu, variant.get("ctx"), runtime=runtime)
     else:
-      if getattr(args, "make_room", False) and make_room(variant, gpu, profile, keep=rid):
+      if getattr(args, "make_room", False) and make_room(variant, gpu, profile, keep=rid, runtime=runtime):
         write_status(catalog, profile, {rid: "activating"})
-      before_ram, before_gpu = check_headroom(variant, gpu)
+      before_ram, before_gpu = check_headroom(variant, gpu, runtime=runtime)
     if manifest.get("image"):
       ensure_image(manifest["image"])
     voice_setup = "# Running a Voice memory variant\n"
