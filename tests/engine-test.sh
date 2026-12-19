@@ -3878,6 +3878,28 @@ with (patch.object(a, "free_memory", side_effect=dual_nv_free({"GPU-4090": 6.0, 
         and a._gpu_selector(twin_nv_profile, picked_twin) == "GPU-4090-B"
         and a._manifest_gpu(twin_nv_profile, {"gpu": "nvidia-rtx4090", "gpu_device": "GPU-4090-B"}) == nv_4090_b)
 
+twin_video_cat = SimpleNamespace(recipes={
+  "twin-vid": {"kind": "video", "video": {"fps": 24, "reference_frames": 24, "gib_per_frame": 1.0 / 24, "max_seconds": 10}},
+})
+twin_record = {"models": {"twin-other": {"kind": "text", "unit": "active"}, "twin-vid": {"kind": "video", "unit": "active"}}}
+twin_manifests = {
+  "twin-other": {"gpu": "nvidia-rtx4090", "gpu_device": "GPU-4090", "variant": {"peak_gpu_gib": 18, "peak_ram_gib": 4}},
+  "twin-vid": {"gpu": "nvidia-rtx4090", "gpu_device": "GPU-4090-B", "variant": {"peak_gpu_gib": 16, "peak_ram_gib": 4}},
+}
+clip_vram_devices = []
+def twin_held_vram(cg, device=None):
+  clip_vram_devices.append((cg, device))
+  return (16 * 2**30) if (cg == "/twin-vid" and device == "GPU-4090-B") else (18 * 2**30 if cg == "/twin-other" and device == "GPU-4090" else 0)
+with (patch.object(a, "load_model", side_effect=twin_manifests.get),
+      patch.object(a, "free_memory", side_effect=dual_nv_free({"GPU-4090": 6.0, "GPU-4090-B": 8.0})),
+      patch.object(a, "unit_props", side_effect=lambda rid, *_: {"ControlGroup": f"/{rid}"}),
+      patch.object(a, "held_vram_bytes", side_effect=twin_held_vram)):
+  a.add_clip_lengths(twin_record, twin_video_cat, twin_nv_profile)
+check("add_clip_lengths isolates identical-family NVIDIA cards by UUID when computing video max_seconds",
+      twin_record["models"]["twin-vid"]["max_seconds"] == 9
+      and clip_vram_devices == [("/twin-vid", "GPU-4090-B")],
+      repr((twin_record["models"]["twin-vid"], clip_vram_devices)))
+
 # 5. Single discrete GPU + integrated GPU: busy discrete GPU does NOT silently downgrade to iGPU,
 #    and even two busy discrete GPUs beside an iGPU never silently downgrade to the iGPU.
 dual_amd_plus_igpu = {"platform": "x86", "ram_gib": 64, "ram_class": 64, "gpus": [

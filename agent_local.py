@@ -5339,7 +5339,7 @@ def add_clip_lengths(record, catalog, profile, pending=None):
       return None
     # A pair's entry is this machine's own GPU, with its memory per node: the same card.
     family = next((single for single, pair in PAIR_FAMILIES.items() if pair == gpu["family"]), gpu["family"])
-    return gpu, (family, gpu.get("render_node", ""), gpu.get("sysfs", ""))
+    return gpu, (family, gpu.get("render_node", ""), gpu.get("sysfs", ""), _gpu_device_id(gpu) or "")
   holding = {}
   for rid, model in record["models"].items():
     loaded = rid in pending or model["unit"] in ("active", "activating", "deactivating", "removing")
@@ -5360,8 +5360,9 @@ def add_clip_lengths(record, catalog, profile, pending=None):
       room = min(room, profile["ram_gib"] + _uma_vram_gib(gpu) - RESERVE_GIB - sum(peak_ram for _, _, peak_ram in others.values()))
     elif gpu.get("vendor") == "nvidia":
       _, gpu_free = free_memory(gpu)
+      device = gpu.get("nvidia_uuid") or gpu.get("nvidia_index")
       managed_used = sum(
-        gib(held_vram_bytes(cg))
+        gib(held_vram_bytes(cg, device=device))
         for mid, (other_card, _, _) in holding.items()
         if other_card == card and (cg := unit_props(mid, "ControlGroup").get("ControlGroup"))
       )
