@@ -29,7 +29,7 @@ RUN git -C /src apply /patches/*.patch \
       -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
       -DCMAKE_CUDA_FLAGS="--compress-mode=size --concat" \
       -DCMAKE_BUILD_TYPE=Release \
- && cmake --build /build -j"$(nproc)" \
+ && cmake --build /build --target ace-server -j"$(nproc)" \
  && test -f /build/libggml-cuda.so \
  && test -f /build/libggml-cpu-x64.so \
  && mkdir -p /out/usr/bin /out/usr/local/lib \
