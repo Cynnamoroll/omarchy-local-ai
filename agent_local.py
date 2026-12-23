@@ -1863,24 +1863,19 @@ def fits(variant, profile, gpu, runtime=None):
   return True, ""
 
 
-def ordered_variants(recipe, gpu):
-  discrete = discrete_gpu(gpu)
-  return sorted(recipe.get("variant", []),
-                key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
-
-
 def candidate_variants(recipe, gpu, runtime=None):
   """Variants ordered best-first for `gpu`, omitting unified-measured variants at any context
   where the recipe already defines an explicit discrete variant on a discrete GPU."""
-  variants = ordered_variants(recipe, gpu)
-  if discrete_gpu(gpu):
+  discrete = discrete_gpu(gpu)
+  variants = recipe.get("variant", [])
+  if discrete:
     discrete_ctxs = {v.get("ctx") for v in variants if discrete_variant(v)}
-    if discrete_ctxs:
-      variants = [
-        v for v in variants
-        if not (v.get("ctx") in discrete_ctxs and _unified_measured_on_discrete(v, gpu, runtime))
-      ]
-  return variants
+    variants = [
+      v for v in variants
+      if not (v.get("ctx") in discrete_ctxs and _unified_measured_on_discrete(v, gpu, runtime))
+    ]
+  return sorted(variants,
+                key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
 
 
 def pick_variant(recipe, profile, gpu, ctx=None, runtime=None):
