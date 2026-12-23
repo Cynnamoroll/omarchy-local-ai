@@ -3805,33 +3805,38 @@ rtx4090 = {
   "compute_cap": "8.9", "nvidia_index": "0", "nvidia_uuid": "GPU-4090", "sysfs": "",
 }
 rtx5090_lap = dict(rtx4090, family="nvidia-rtx5090-laptop", compute_cap="12.0", nvidia_uuid="GPU-5090L")
-cuda_offload_rt = real_catalog.runtimes["llamacpp-cuda-x86-keyfile"]
+inkling_offload_recipe = real_catalog.recipes["inkling-2-mini-llamacpp-cuda-offload"]
+qwen_offload_recipe = real_catalog.recipes["qwen4-35b-a3b-llamacpp-cuda-offload"]
+cuda_offload_rt = real_catalog.runtimes[inkling_offload_recipe["runtime"]]
+qwen_offload_rt = real_catalog.runtimes[qwen_offload_recipe["runtime"]]
 cuda_sdcpp_rt = real_catalog.runtimes["sdcpp-cuda-x86"]
 cuda_basalt_rt = real_catalog.runtimes["basalt-cuda-x86"]
 cuda_llama_rt = real_catalog.runtimes["llamacpp-cuda-x86"]
-inkling_cuda_offload = real_catalog.recipes["inkling-2-mini-llamacpp-cuda-offload"]["variant"][0]
-qwen4_cuda_offload = real_catalog.recipes["qwen4-35b-a3b-llamacpp-cuda-offload"]["variant"][0]
+inkling_cuda_offload = next(v for v in inkling_offload_recipe["variant"] if v["peak_ram_gib"] > v["peak_gpu_gib"])
+qwen4_cuda_offload = next(v for v in qwen_offload_recipe["variant"] if v["peak_ram_gib"] > v["peak_gpu_gib"])
 z_cuda_offload = next(v for v in real_catalog.recipes["z-image-turbo-sdcpp-cuda-x86"]["variant"] if v["peak_ram_gib"] >= v["peak_gpu_gib"])
-basalt_qwen4 = real_catalog.recipes["qwen4-35b-a3b-basalt-cuda-x86"]["variant"][0]
+basalt_qwen4 = next(v for v in real_catalog.recipes["qwen4-35b-a3b-basalt-cuda-x86"]["variant"]
+                    if v["peak_ram_gib"] > v["peak_gpu_gib"])
 inkling_cuda_std = real_catalog.recipes["inkling-2-mini-llamacpp-cuda"]["variant"][0]
 rtx4090_16g = {"platform": "x86", "ram_gib": 16.0, "ram_class": 16, "gpus": [rtx4090]}
 rtx4090_24g = {"platform": "x86", "ram_gib": 24.0, "ram_class": 32, "gpus": [rtx4090]}
 rtx5090_32g = {"platform": "x86", "ram_gib": 32.0, "ram_class": 32, "gpus": [rtx5090_lap]}
 rtx5090_48g = {"platform": "x86", "ram_gib": 48.0, "ram_class": 48, "gpus": [rtx5090_lap]}
 offload_manifest = {
-  "schema": 1, "recipe_id": "inkling-2-mini-llamacpp-cuda-offload", "runtime_id": "llamacpp-cuda-x86-keyfile",
+  "schema": 1, "recipe_id": "inkling-2-mini-llamacpp-cuda-offload", "runtime_id": inkling_offload_recipe["runtime"],
   "gpu": "nvidia-rtx4090", "variant": inkling_cuda_offload, "runtime": cuda_offload_rt,
 }
 with patch.object(a.platform, "machine", return_value="x86_64"):
   check("discrete-only CUDA runtimes (including CPU-offload) still require full peak_ram_gib host RAM",
         not a.runtime_supports_unified(cuda_offload_rt)
+        and not a.runtime_supports_unified(qwen_offload_rt)
         and not a.runtime_supports_unified(cuda_sdcpp_rt)
         and not a.runtime_supports_unified(cuda_basalt_rt)
-        and a.start_needs_gib(inkling_cuda_offload, rtx4090, cuda_offload_rt) == 14
-        and a.start_needs_gib(qwen4_cuda_offload, rtx4090, cuda_offload_rt) == 18
-        and a.start_needs_gib(z_cuda_offload, rtx4090, cuda_sdcpp_rt) == 14
-        and a.start_needs_gib(basalt_qwen4, rtx5090_lap, cuda_basalt_rt) == 33
-        and a.start_needs_gib(inkling_cuda_std, rtx5090_lap, cuda_llama_rt) == 4
+        and a.start_needs_gib(inkling_cuda_offload, rtx4090, cuda_offload_rt) == inkling_cuda_offload["peak_ram_gib"]
+        and a.start_needs_gib(qwen4_cuda_offload, rtx4090, qwen_offload_rt) == qwen4_cuda_offload["peak_ram_gib"]
+        and a.start_needs_gib(z_cuda_offload, rtx4090, cuda_sdcpp_rt) == z_cuda_offload["peak_ram_gib"]
+        and a.start_needs_gib(basalt_qwen4, rtx5090_lap, cuda_basalt_rt) == basalt_qwen4["peak_ram_gib"]
+        and a.start_needs_gib(inkling_cuda_std, rtx5090_lap, cuda_llama_rt) == inkling_cuda_std["peak_ram_gib"]
         and not a.fits(inkling_cuda_offload, rtx4090_16g, rtx4090, runtime=cuda_offload_rt)[0]
         and a.fits(inkling_cuda_offload, rtx4090_24g, rtx4090, runtime=cuda_offload_rt)[0]
         and not a.fits(z_cuda_offload, rtx4090_16g, rtx4090, runtime=cuda_sdcpp_rt)[0]
@@ -3923,14 +3928,17 @@ r9700_10g = {"platform": "x86", "ram_gib": 10.0, "ram_class": 16, "gpus": [r9700
 vk_acestep_rt = real_catalog.runtimes["acestep"]
 rtx_12g = dict(rtx4090, vram_gib=12.0, memory_gib=12.0, max_memory_gib=12.0, vram_class=12)
 rtx_16g_bw = dict(rtx5090_lap, vram_gib=16.0, memory_gib=16.0, max_memory_gib=16.0, vram_class=16)
+basalt_16g, _ = a.pick_variant(real_catalog.recipes["inkling-2-mini-basalt-cuda-x86"],
+                               {"platform": "x86", "ram_gib": 48.0, "ram_class": 48, "gpus": [rtx_16g_bw]},
+                               rtx_16g_bw, runtime=cuda_basalt_rt)
 check("pick_variant on a discrete GPU does not fall through to unified variants when a discrete variant exists at the same ctx",
       a.pick_variant(real_catalog.recipes["flux2-klein-4b-sdcpp"], r9700_10g, r9700, runtime=vk_sdcpp_rt)[0] is None
       and a.pick_variant(real_catalog.recipes["z-image-turbo-sdcpp"], r9700_10g, r9700, runtime=vk_sdcpp_rt)[0] is None
       and a.pick_variant(real_catalog.recipes["ace-step-1.5-turbo-acestep"], r9700_10g, r9700, runtime=vk_acestep_rt)[0] is None
       and a.pick_variant(real_catalog.recipes["z-image-turbo-sdcpp-cuda-x86"],
                          {"platform": "x86", "ram_gib": 24.0, "ram_class": 32, "gpus": [rtx_12g]}, rtx_12g, runtime=cuda_sdcpp_rt)[0] == z_cuda_offload
-      and a.pick_variant(real_catalog.recipes["inkling-2-mini-basalt-cuda-x86"],
-                         {"platform": "x86", "ram_gib": 48.0, "ram_class": 48, "gpus": [rtx_16g_bw]}, rtx_16g_bw, runtime=cuda_basalt_rt)[0]["peak_gpu_gib"] == 14.5)
+      and basalt_16g is not None and basalt_16g["ctx"] == 262144
+      and not a.discrete_variant(basalt_16g))
 
 # status_record() and model_record() forward catalog to start_fit() so partial manifests without
 # embedded runtime.gpus still resolve their runtime and report fits accurately.
