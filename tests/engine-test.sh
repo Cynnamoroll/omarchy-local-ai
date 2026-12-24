@@ -1440,6 +1440,7 @@ pair_text = a.render_container("paired", paired, pair_rt, paired["variant"][0], 
 pair_port = a.port_for("paired")
 check("the pair unit shares the host network and publishes nothing", "Network=host" in pair_text and "PublishPort" not in pair_text)
 check("the pair unit binds its API to loopback on the model's port", f'"--host" "127.0.0.1" "--port" "{pair_port}"' in pair_text and f"127.0.0.1:{pair_port}/health" in pair_text)
+check("a pair gets its unit's longer start limit from the startup health check too", "HealthStartupRetries=500" in pair_text and "TimeoutStartSec=20m" in pair_text)
 check("the pair unit mounts rank 0's inputs and reads the link from its environment file", f"models/paired/{a.rank_folder('b' * 16, 0, pair_rt)}:/prepared:ro" in pair_text and "EnvironmentFile=%h/.local/state/omarchy/agent-local/pair/paired.env" in pair_text)
 engine = a._quote(a.ENGINE)
 check("the pair unit starts and stops rank 1 with itself, run by the engine's own path",
@@ -1603,6 +1604,32 @@ check("rank 1 starts on the peer as its user, with the head's command and the sa
       and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}:/models:ro" in worker
       and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}.rank1:/state" in worker
       and worker[worker.index("f" * 64) + 1:][:2] == ["server", "serve"] and worker[-4:] == ["--host", "127.0.0.1", "--port", str(a.port_for("paired"))], repr(worker))
+# A runtime whose ranks prove a key to each other gets a new one at every start, in both secret stores only.
+keyed_rt = dict(same_rt, pair=dict(same_rt["pair"], secret="TF_RANK_SECRET_FILE"))
+check("a paired runtime may name the variable of its ranks' key file", not a.validate_runtime("keyed", keyed_rt), "\n".join(a.validate_runtime("keyed", keyed_rt)))
+for bad_secret in ("OMARCHY_LOCAL_KEY", "NCCL_SOCKET_IFNAME", "TF_RANK", "not a name", 5):
+  check(f"but not {bad_secret!r}", any("pair.secret" in error for error in a.validate_runtime("keyed", dict(same_rt, pair=dict(same_rt["pair"], secret=bad_secret)))))
+keyed_text = a.render_container("paired", paired, keyed_rt, paired["variant"][0], {"model": "model"}, pair_gpu, "b" * 16)
+check("rank 0 mounts the pair's key, and an unkeyed pair none", "Secret=omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400\n" in keyed_text and "omarchy-pair-key" not in same_text)
+a.write_pair_setup(dict(setup, runtime=keyed_rt))
+pair_keys = []
+for _ in range(2):
+  with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom"), patch.object(a, "pair_ssh") as ssh, patch.object(a, "pair_limits"), patch.object(a, "pair_python"), \
+       patch.object(a, "peer_data_dir", return_value="/home/bob/data"), patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="")) as stored:
+    a.pair_worker_start("paired")
+  pair_keys.append(stored.call_args.kwargs["input"])
+  secret_call, start_call = ssh.call_args_list
+  check("both machines store the same key, before rank 1 starts", secret_call.kwargs["input"] == pair_keys[-1] and len(pair_keys[-1]) == 64
+        and stored.call_args.args[0] == ["podman", "secret", "create", "omarchy-agent-local-key-pair-paired", "-"]
+        and secret_call.args[1].endswith("; podman secret create omarchy-agent-local-key-pair-paired -"))
+  check("each drops the last start's key first, without needing one", stored.call_args_list[-2].args[0] == ["podman", "secret", "rm", "omarchy-agent-local-key-pair-paired"]
+        and secret_call.args[1].startswith("podman secret rm omarchy-agent-local-key-pair-paired >/dev/null 2>&1; "))
+  keyed_worker, keyed_head = shlex.split(start_call.args[1]), Path(a.pair_env_path("paired")).read_text()
+  check("the key itself is in no command or environment file, only its path", pair_keys[-1] not in start_call.args[1] + keyed_head
+        and "TF_RANK_SECRET_FILE=/tmp/omarchy-pair-key" in keyed_worker and "TF_RANK_SECRET_FILE=/tmp/omarchy-pair-key\n" in keyed_head
+        and keyed_worker[keyed_worker.index("--secret") + 1] == "omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400"
+        and keyed_worker.index("--secret") < keyed_worker.index("f" * 64))
+check("every start has its own key", pair_keys[0] != pair_keys[1])
 os.unlink(a.pair_setup_path("paired"))
 # What the peer is sent runs there on its own, with nothing of this engine beside it.
 def alone(peer, command, input=None, timeout=60, check=True):

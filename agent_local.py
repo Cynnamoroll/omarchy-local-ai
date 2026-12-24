@@ -25,6 +25,7 @@ import posixpath
 import pty
 import random
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -1285,6 +1286,10 @@ def validate_pair_runtime(where, runtime, run):
   state = pair.get("state")
   if state is not None and not (isinstance(state, str) and re.match(r"^/[a-z][a-z0-9_-]*$", state) and state not in ("/models", "/prepared", "/tmp")):
     errors.append(f"{where}.pair.state: must be one top-level path such as /state, not /models, /prepared or /tmp")
+  secret = pair.get("secret")
+  if secret is not None and not (isinstance(secret, str) and ENV_RE.match(secret) and secret != KEY_ENV and secret not in PAIR_NCCL
+                                 and not any(secret in pair[name] for name in ("env", "head_env", "worker_env") if isinstance(pair.get(name), dict))):
+    errors.append(f"{where}.pair.secret: must be the variable that names the ranks' key file, which no env table sets")
   # Without a worker command rank 1 runs the head's own invocation: its server compares the two.
   prepared = pair.get("prepared_gib")
   if prepared is not None and not (isinstance(prepared, (int, float)) and prepared > 0):
@@ -2973,6 +2978,8 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
       "Ulimit=stack=67108864:67108864",
       "Tmpfs=/tmp",
     ]
+    if runtime["pair"].get("secret"):
+      lines.append(f"Secret={pair_secret_name(rid)},type=mount,target={PAIR_SECRET_FILE},mode=0400")
     entrypoint, argv, env, _ = head_argv(runtime, recipe, variant, roles, rid)
   else:
     lines += [
@@ -3014,7 +3021,9 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     # is ready; once it passes, the regular check takes over every 30s.
     "HealthStartupCmd=" + probe_json,
     "HealthStartupInterval=2s",
-    "HealthStartupRetries=300",
+    # Podman stops the container after the last one: under the unit's own TimeoutStartSec, which a
+    # pair's first start, writing its prepared weights, comes near.
+    f"HealthStartupRetries={500 if pair else 300}",
     "HealthStartupSuccess=1",
     "HealthCmd=" + probe_json,
     "HealthInterval=30s",
@@ -3988,6 +3997,28 @@ def head_argv(runtime, recipe, variant, roles, rid):
   return entrypoint, argv + [runtime["listen"]["host"], "127.0.0.1", runtime["listen"]["port"], str(port_for(rid))], env, skipped
 
 
+# On each rank's own tmpfs: Podman 4.9 can't make a mountpoint in /run/secrets on a read-only root.
+PAIR_SECRET_FILE = "/tmp/omarchy-pair-key"
+
+
+def pair_secret_name(rid):
+  return f"{SECRET}-pair-{rid}"
+
+
+def renew_pair_secret(rid, peer):
+  """A new key for this start, which both ranks prove to each other: in each machine's Podman
+  secret store, passed on stdin, so it's in no command line, unit or environment file."""
+  key = secrets.token_hex(32)
+  # Not --replace: Podman 4.9 fails it when there's no secret of that name yet.
+  name = pair_secret_name(rid)
+  create = ["podman", "secret", "create", name, "-"]
+  subprocess.run(["podman", "secret", "rm", name], capture_output=True)
+  result = subprocess.run(create, input=key, capture_output=True, text=True)
+  if result.returncode != 0:
+    raise LocalError(f"Couldn't store the pair's key: {result.stderr.strip()}")
+  pair_ssh(peer, f"podman secret rm {shlex.quote(name)} >/dev/null 2>&1; {shlex.join(create)}", input=key)
+
+
 def worker_name(rid):
   return f"{UNIT_PREFIX}{rid}-rank1"
 
@@ -4269,6 +4300,8 @@ def pair_worker_start(rid):
   def environment(rank, side, own):
     env = {**spec.get("env", {}), **spec.get(own, {})}
     env = {name: _placeholders(value, values(rank, side)) for name, value in env.items()}
+    if spec.get("secret"):
+      env[spec["secret"]] = PAIR_SECRET_FILE
     env.update(NCCL_SOCKET_IFNAME=side["dev"], NCCL_IB_HCA=",".join(side["hcas"]), NCCL_IB_GID_INDEX=str(side["gid"]))
     return env
   head = environment(0, here, "head_env")
@@ -4285,6 +4318,9 @@ def pair_worker_start(rid):
              "--network", "host", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "all", "--security-opt", "no-new-privileges", "--device", "nvidia.com/gpu=all", "--device", "/dev/infiniband",
              "--ulimit", "memlock=-1:-1", "--ulimit", "stack=67108864:67108864",
              "-v", f"{peer_fileset_dir(pair, rid, fileset, peer_data)}:/models:ro", "-v", rank_mount(runtime, rank_dir(rid, fileset, 1, peer_data, runtime))]
+  if spec.get("secret"):
+    renew_pair_secret(rid, pair["peer"])
+    command += ["--secret", f"{pair_secret_name(rid)},type=mount,target={PAIR_SECRET_FILE},mode=0400"]
   if run.get("shm_size_gib"):
     command += ["--shm-size", f"{int(run['shm_size_gib'] * 1024)}m"]
   for name, value in sorted(worker.items()):
@@ -4316,7 +4352,7 @@ def pair_remove(manifest, local_only=False):
   subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
   try:
     base = os.path.join(peer_data_dir(setup), "models", rid)
-    command = f"podman rm -f {q(worker_name(rid))} {q(prepare_name(rid, 1))} >/dev/null 2>&1; rm -rf -- {q(base)}"
+    command = f"podman rm -f {q(worker_name(rid))} {q(prepare_name(rid, 1))} >/dev/null 2>&1; podman secret rm {q(pair_secret_name(rid))} >/dev/null 2>&1; rm -rf -- {q(base)}"
     if setup["image_id"] not in others:
       command += f"; podman rmi {q(setup['image_id'])} >/dev/null 2>&1"
     pair_ssh(setup["peer"], command + "; true", timeout=600)
@@ -4325,6 +4361,7 @@ def pair_remove(manifest, local_only=False):
       raise LocalError(f"Can't reach {setup['host']} to remove {rid}'s copies there ({error.short}). Run remove again once it's back, "
                        f"or with --local-only if it's gone for good", short=f"{setup['host']} unreachable")
     say(f"Leaving {rid}'s copies on {setup['host']}, which can't be reached: {error.short}")
+  subprocess.run(["podman", "secret", "rm", pair_secret_name(rid)], capture_output=True)
   for path in (pair_env_path(rid), pair_setup_path(rid)):
     if os.path.exists(path):
       os.unlink(path)

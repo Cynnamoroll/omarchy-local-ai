@@ -222,7 +222,10 @@ The head unit runs rank 0. Its `ExecStartPre` (`link-worker start`) reads the li
 it is now (each side's netdev, address, RoCE devices and the RoCE v2 GID index of its
 IPv4 address), checks the peer's free memory, writes the unit's environment file and
 starts rank 1 on the peer as `omarchy-agent-local-model-<recipe>-rank1`; its
-`ExecStopPost` stops it. Start, stop and the panel treat the pair as one model.
+`ExecStopPost` stops it. A runtime whose ranks prove a
+key to each other names the variable that holds its path in `[pair] secret`: every start
+puts a new key in both machines' Podman secret stores, mounted at that path in each rank.
+Start, stop and the panel treat the pair as one model.
 Admission checks free memory on both machines. `remove` also removes the peer's
 container, files and, when no other paired recipe uses it, its image; while the peer
 can't be reached it fails before deleting anything, so it can run again, unless
