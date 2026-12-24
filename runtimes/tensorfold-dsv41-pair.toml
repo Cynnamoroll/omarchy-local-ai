@@ -3,9 +3,9 @@
 # this machine, beside the recipe's image encoder; rank 1 is tf-dsv41 follow on the paired machine. They rendezvous over
 # the ConnectX-7 cable (TCP on master_port), where each proves the start's key to the other, and exchange a decode
 # round's activations over RoCE on both rails. Settings are the recipe's own (engine.env in the image).
-image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:f6f4194c2fc4ceaedc5491dcf4e86e048bde00486d881cfaadb9dd94aca87228"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:66e95bc995a4a2a00e40e0c32cca3e3a245b1f97e209b620b13442ee6abc4a6f"
 tier = "third-party"
-review = "reviews/tensorfold-dsv41-f6f4194c2fc4.toml"
+review = "reviews/tensorfold-dsv41-66e95bc995a4.toml"
 port = 8888
 command = ["/opt/omarchy/serve"]
 listen = { host = "--host", port = "--port" }
@@ -32,8 +32,11 @@ secret = "TF_RANK_SECRET_FILE"
 # Each rank's share of Engram's tables, packed as the engine reads them (/opt/omarchy/prepare in the image).
 prepare = ["/opt/omarchy/prepare", "@RANK@", "@WORLD@"]
 prepared_gib = 196
+# What an update keeps of them: the tables, which prepare checks again, and the weights and checkpoint checksums, which
+# the engine finds by their content.
+keep = ["engram", "weights", ".cache/tensorfold/file-digests"]
 # Each rank's folder is writable while serving, for the weights as the engine lays them out in memory (about 100 GiB).
-# The first start writes them and later ones read them, which is most of a start's time. An image update starts afresh.
+# The first start writes them and later ones read them, which is most of a start's time.
 state = "/state"
 # Rank 1, with the image's own settings.
 worker = ["/opt/omarchy/follow"]
