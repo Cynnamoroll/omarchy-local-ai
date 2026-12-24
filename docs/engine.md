@@ -216,7 +216,7 @@ rendezvous and NCCL sockets), ahead of Omarchy's SSH rate limit. `use` of a pair
    the file set read-only at `/models`, writing `models/<recipe>/<fileset>.<generation>.rank0`,
    and goes on with the peer meanwhile;
 3. copies the image to the peer (`podman save | podman load`, by image ID) unless it
-   has it, and the file set with rsync over the cable;
+   has it, and the file set with rsync over the cable, the large files in eight streams;
 4. runs `prepare` for rank 1 there into `<fileset>.<generation>.rank1`, waits for rank 0's,
    and drops older file sets once the new setup has started.
 

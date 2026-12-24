@@ -4341,6 +4341,58 @@ def pair_setup(rid, manifest, runtime, pair):
     stream(pair_ssh_argv() + [peer, command], f"Preparing rank 1 on {pair['host']}")
 
 
+# One SSH stream encrypts on one core, about 1 GB/s; the cable and both disks take several times that.
+COPY_STREAMS = 8
+
+
+def copy_large(peer, ssh, models, target):
+  """Sends a file set's large files over the link, several at a time. rsync skips the ones the peer has."""
+  files = []
+  for directory, _, names in os.walk(models):
+    for name in names:
+      path = os.path.join(directory, name)
+      if not os.path.islink(path) and os.path.getsize(path) >= 2**28:
+        files.append((os.path.getsize(path), os.path.relpath(path, models)))
+  # The largest first, each to the stream with the least to send.
+  groups = [[0, []] for _ in range(min(COPY_STREAMS, len(files)))]
+  for size, name in sorted(files, reverse=True):
+    group = min(groups, key=lambda group: group[0])
+    group[0] += size
+    group[1].append(name)
+  if len(groups) < 2:
+    return
+  total, sent, shown, lock, running = sum(size for size, _ in files), 0, time.monotonic(), threading.Lock(), []
+
+  def send(names):
+    nonlocal sent, shown
+    argv = ["rsync", "-a", "--partial", "--files-from=-", "--out-format=%l", "-e", ssh, f"{models}/", f"{peer}:{target}/"]
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+      running.append(process)
+      process.stdin.write("".join(name + "\n" for name in names))
+      process.stdin.close()
+      for line in process.stdout:
+        with lock:
+          sent += int(line) if line.strip().isdigit() else 0
+          if time.monotonic() - shown >= 10:
+            shown = time.monotonic()
+            say(f"  {gib(sent):.0f} of {gib(total):.0f} GiB")
+      error = process.stderr.read()
+    if process.returncode != 0:
+      raise LocalError(f"Copying the model files to {peer} failed: {error.strip()[-400:]}", short="Copying to the peer failed")
+
+  with concurrent.futures.ThreadPoolExecutor(len(groups)) as pool:
+    sending = [pool.submit(send, names) for _, names in groups]
+    try:
+      for done in concurrent.futures.as_completed(sending):
+        done.result()
+    except BaseException:
+      for waiting in sending:
+        waiting.cancel()
+      for process in running:
+        process.terminate()
+      raise
+
+
 def pair_copy(runtime, pair, ident, models, target, peer_rank):
   """The image and the file set on the peer, over the link, and an empty folder for its rank."""
   peer = pair["peer"]
@@ -4355,8 +4407,10 @@ def pair_copy(runtime, pair, ident, models, target, peer_rank):
     pair_ssh(peer, f"podman image exists {q(ident)}")
   say(f"Copying the model files to {pair['host']} over the link (only what it lacks)")
   pair_ssh(peer, f"mkdir -p {q(target)}")
-  stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive",
-          "-e", shlex.join(pair_ssh_argv() + ["-o", "Compression=no", "-c", "aes128-gcm@openssh.com"]),
+  ssh = shlex.join(pair_ssh_argv() + ["-o", "Compression=no", "-c", "aes128-gcm@openssh.com"])
+  copy_large(peer, ssh, models, target)
+  # Everything else, and nothing the file set doesn't hold.
+  stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive", "-e", ssh,
           f"{models}/", f"{peer}:{target}/"], f"Copying the model files to {pair['host']}")
   pair_ssh(peer, f"mkdir -p {q(peer_rank)}")
 

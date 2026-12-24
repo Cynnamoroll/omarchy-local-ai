@@ -1754,6 +1754,29 @@ order, error = pair_run("rank 0")
 check("rank 0 failing stops the setup before rank 1 prepares, with what it printed", "rank 1" not in order and error == "Preparing rank 0 failed: no shards", repr((order, error)))
 order, error = pair_run("rank 1")
 check("rank 1 failing stops rank 0", order[:3] == ["rank 0 starts", "rank 1", "rank 0 stopped"] and order[-1] == "rank 0 ends" and error == "Preparing rank 1 on spark2 failed", repr((order, error)))
+# The peer gets the large files several at a time, each once, and one failing ends the rest.
+base = Path(a.data_dir(), "models", "copy")
+(base / "model").mkdir(parents=True)
+for i in range(20):
+  with open(base / "model" / f"m{i}", "wb") as handle:
+    handle.truncate(2**28 + i)
+(base / "model" / "config.json").write_text("{}")
+far = Path(tempfile.mkdtemp())
+stand_in = far / "rsync"
+stand_in.write_text("""#!/bin/bash
+names=$(cat); echo "$names" > "$(mktemp "$0.XXXXXX")"
+if [[ -e $0-fail ]]; then grep -qx model/m19 <<<"$names" && { echo "disk full" >&2; exit 11; }; exec sleep 30; fi
+echo "$names" | sed 's/.*/268435456/'
+""")
+stand_in.chmod(0o755)
+with patch.dict(os.environ, PATH=f"{far}:{os.environ['PATH']}"):
+  a.copy_large("10.99.1.2", "ssh", str(base), "/there")
+  lists = [path.read_text().split() for path in far.glob("rsync.*")]
+  check("the large files go to the peer in eight streams, each file once", len(lists) == 8 and sorted(sum(lists, [])) == sorted(f"model/m{i}" for i in range(20)), repr(lists))
+  (far / "rsync-fail").touch()
+  began = time.monotonic()
+  raises("a stream that fails ends the others", lambda: a.copy_large("10.99.1.2", "ssh", str(base), "/there"), "disk full")
+  check("without waiting for them", time.monotonic() - began < 10)
 # An update starts from what the setup before it prepared at the runtime's keep paths, without touching that setup.
 base = Path(a.data_dir(), "models", "carry")
 def generation(name, **files):
