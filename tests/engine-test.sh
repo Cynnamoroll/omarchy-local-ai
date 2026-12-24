@@ -1712,6 +1712,8 @@ with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0
   a.pair_remove({"recipe_id": "paired", "pair": {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob", "image_id": "c" * 64}})
 check("remove stops a prepare a cancelled setup left running, here and on the peer",
       any(call.args[0] == ["podman", "rm", "-f", a.prepare_name("paired", 0)] for call in local.call_args_list) and a.prepare_name("paired", 1) in remote.call_args.args[1])
+check("remove deletes the peer's containers one at a time, as Podman 4.9 removes none when one of them is gone",
+      all(f"podman rm -f {name} >" in remote.call_args.args[1] for name in (a.worker_name("paired"), a.prepare_name("paired", 1))), remote.call_args.args[1])
 check("the pair unit keeps the container restrictions", all(line in pair_text for line in ("ReadOnly=true", "DropCapability=all", "NoNewPrivileges=true", "AddDevice=/dev/infiniband")))
 if generator:
   quadlets = Path(a.quadlet_dir())

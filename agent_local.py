@@ -4352,7 +4352,8 @@ def pair_remove(manifest, local_only=False):
   subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
   try:
     base = os.path.join(peer_data_dir(setup), "models", rid)
-    command = f"podman rm -f {q(worker_name(rid))} {q(prepare_name(rid, 1))} >/dev/null 2>&1; podman secret rm {q(pair_secret_name(rid))} >/dev/null 2>&1; rm -rf -- {q(base)}"
+    # One at a time: given a name that's gone, Podman 4.9 removes none of them.
+    command = f"podman rm -f {q(worker_name(rid))} >/dev/null 2>&1; podman rm -f {q(prepare_name(rid, 1))} >/dev/null 2>&1; podman secret rm {q(pair_secret_name(rid))} >/dev/null 2>&1; rm -rf -- {q(base)}"
     if setup["image_id"] not in others:
       command += f"; podman rmi {q(setup['image_id'])} >/dev/null 2>&1"
     pair_ssh(setup["peer"], command + "; true", timeout=600)
