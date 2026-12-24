@@ -895,34 +895,20 @@ def fabric_side(peer):
       return []
   return {"addr": src, "dev": dev, "hca": hca, "gid": gid, "hcas": hcas, "devs": [d for h in hcas for d in netdevs(h)]}
 def carry_prepared(base, fileset, folder, rank, keep):
-  """Gives a new generation's rank folder what an earlier one of the same file set already made at the
-  paths in keep: large files as hard links, which take no disk, small ones as copies. The earlier
-  generation keeps its own names, so removing or replacing either leaves the other whole."""
-  target = os.path.join(base, folder)
-  others = [os.path.join(base, name) for name in (os.listdir(base) if os.path.isdir(base) else [])
+  """Gives a new generation's rank folder what the one before it holds at the paths in keep, as hard links: they
+  take no disk, and removing either generation leaves the other whole."""
+  others = [name for name in (os.listdir(base) if os.path.isdir(base) else [])
             if name != folder and name.startswith(fileset + ".") and name.endswith(f".rank{rank}")]
-  def link(source, dest):
-    if os.path.getsize(source) < 2**20:
-      return shutil.copy2(source, dest)
-    os.link(source, dest)
-    return dest
   carried = []
   for path in keep:
-    dest = os.path.join(target, path)
-    sources = [os.path.join(other, path) for other in others]
-    sources = [source for source in sources if os.path.isdir(source) and not os.path.islink(source)]
-    if os.path.lexists(dest) or not sources:
+    dest = os.path.join(base, folder, path)
+    sources = [source for source in (os.path.join(base, name, path) for name in others) if os.path.isdir(source)]
+    if os.path.exists(dest) or not sources:
       continue
-    partial = dest + ".carry"
-    shutil.rmtree(partial, ignore_errors=True)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    try:
-      shutil.copytree(max(sources, key=os.path.getmtime), partial, symlinks=True, copy_function=link)
-      os.rename(partial, dest)
-      carried.append(path)
-    except (OSError, shutil.Error):
-      # Only time is lost: prepare and the server make whatever is missing.
-      shutil.rmtree(partial, ignore_errors=True)
+    shutil.rmtree(dest + ".carry", ignore_errors=True)
+    shutil.copytree(max(sources, key=os.path.getmtime), dest + ".carry", copy_function=os.link)
+    os.rename(dest + ".carry", dest)
+    carried.append(path)
   return carried
 def drop_cache(root, marker):
   """Drops the page cache of every file under root's directories whose name holds marker."""
@@ -4140,12 +4126,10 @@ def prepare_command(runtime, rank):
   return [part.replace("@RANK@", str(rank)).replace("@WORLD@", str(runtime["pair"]["nodes"])) for part in runtime["pair"]["prepare"]]
 
 
-def stream(argv, what, quiet=False):
-  """Runs a long step with its output on this terminal, or, when quiet, only in its error."""
-  shown = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "errors": "replace"} if quiet else {}
-  result = subprocess.run(argv, stdin=subprocess.DEVNULL, **shown)
-  if result.returncode != 0:
-    raise LocalError(f"{what} failed" + (f": {(result.stdout or '').strip()[-400:]}" if quiet else ""), short=f"{what} failed")
+def stream(argv, what):
+  """Runs a long step with its output on this terminal."""
+  if subprocess.run(argv, stdin=subprocess.DEVNULL).returncode != 0:
+    raise LocalError(f"{what} failed", short=f"{what} failed")
 
 
 def prepare_name(rid, rank):
@@ -4244,10 +4228,10 @@ def prepared_shortfall(folder, size_gib):
   return size_gib * 2**30 - have
 
 
-def run_prepare(rid, models, folder, runtime, command, what, quiet=False):
+def run_prepare(rid, models, folder, runtime, command, what):
   """Runs a prepare command here: the file set read-only, its own folder writable, no network."""
   stream(["podman", "run", "--rm", "--name", prepare_name(rid, 0), "--network", "none", *RANK_CONTAINER,
-          "-v", f"{models}:/models:ro", "-v", f"{folder}:/prepared", runtime["image"], *command], what, quiet)
+          "-v", f"{models}:/models:ro", "-v", f"{folder}:/prepared", runtime["image"], *command], what)
 
 
 def prepare_setup(rid, fileset, runtime):
@@ -4291,26 +4275,6 @@ def carry_pair(rid, fileset, runtime, peer, peer_data):
     say("Keeping what the current setup already prepared")
 
 
-@contextlib.contextmanager
-def preparing_here(rid, models, folder, runtime):
-  """Prepares rank 0 in the background while the peer gets its files and prepares rank 1. Yields a
-  check to call between steps, which raises once rank 0 has failed; leaving waits for rank 0, and
-  an error stops it."""
-  with concurrent.futures.ThreadPoolExecutor(1) as pool:
-    head = pool.submit(run_prepare, rid, models, folder, runtime, prepare_command(runtime, 0), "Preparing rank 0", quiet=True)
-    try:
-      yield lambda: head.result() if head.done() else None
-      if not head.done():
-        say("Waiting for rank 0's inputs here")
-      head.result()
-    except BaseException:
-      # Again until it's gone: the container may not have started yet.
-      while not head.done():
-        subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
-        concurrent.futures.wait([head], timeout=1)
-      raise
-
-
 def pair_setup(rid, manifest, runtime, pair):
   """Everything both ranks read before the first start: the image and the file set on the peer, and
   each rank's prepared inputs, made on both machines at once."""
@@ -4332,65 +4296,18 @@ def pair_setup(rid, manifest, runtime, pair):
     pair_copy(runtime, pair, ident, models, target, peer_rank)
     return
   say("Preparing rank 0's inputs here, while the peer gets its files (minutes the first time)")
-  with preparing_here(rid, models, local_rank, runtime) as check:
-    pair_copy(runtime, pair, ident, models, target, peer_rank)
-    check()
-    say(f"Preparing rank 1's inputs on {pair['host']}")
-    command = shlex.join(["podman", "run", "--rm", "--name", prepare_name(rid, 1), "--network", "none", *RANK_CONTAINER,
-                          "-v", f"{target}:/models:ro", "-v", f"{peer_rank}:/prepared", ident, *prepare_command(runtime, 1)])
-    stream(pair_ssh_argv() + [peer, command], f"Preparing rank 1 on {pair['host']}")
-
-
-# One SSH stream encrypts on one core, about 1 GB/s; the cable and both disks take several times that.
-COPY_STREAMS = 8
-
-
-def copy_large(peer, ssh, models, target):
-  """Sends a file set's large files over the link, several at a time. rsync skips the ones the peer has."""
-  files = []
-  for directory, _, names in os.walk(models):
-    for name in names:
-      path = os.path.join(directory, name)
-      if not os.path.islink(path) and os.path.getsize(path) >= 2**28:
-        files.append((os.path.getsize(path), os.path.relpath(path, models)))
-  # The largest first, each to the stream with the least to send.
-  groups = [[0, []] for _ in range(min(COPY_STREAMS, len(files)))]
-  for size, name in sorted(files, reverse=True):
-    group = min(groups, key=lambda group: group[0])
-    group[0] += size
-    group[1].append(name)
-  if len(groups) < 2:
-    return
-  total, sent, shown, lock, running = sum(size for size, _ in files), 0, time.monotonic(), threading.Lock(), []
-
-  def send(names):
-    nonlocal sent, shown
-    argv = ["rsync", "-a", "--partial", "--files-from=-", "--out-format=%l", "-e", ssh, f"{models}/", f"{peer}:{target}/"]
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-      running.append(process)
-      process.stdin.write("".join(name + "\n" for name in names))
-      process.stdin.close()
-      for line in process.stdout:
-        with lock:
-          sent += int(line) if line.strip().isdigit() else 0
-          if time.monotonic() - shown >= 10:
-            shown = time.monotonic()
-            say(f"  {gib(sent):.0f} of {gib(total):.0f} GiB")
-      error = process.stderr.read()
-    if process.returncode != 0:
-      raise LocalError(f"Copying the model files to {peer} failed: {error.strip()[-400:]}", short="Copying to the peer failed")
-
-  with concurrent.futures.ThreadPoolExecutor(len(groups)) as pool:
-    sending = [pool.submit(send, names) for _, names in groups]
+  with concurrent.futures.ThreadPoolExecutor(1) as pool:
+    head = pool.submit(run_prepare, rid, models, local_rank, runtime, prepare_command(runtime, 0), "Preparing rank 0")
     try:
-      for done in concurrent.futures.as_completed(sending):
-        done.result()
+      pair_copy(runtime, pair, ident, models, target, peer_rank)
+      say(f"Preparing rank 1's inputs on {pair['host']}")
+      command = shlex.join(["podman", "run", "--rm", "--name", prepare_name(rid, 1), "--network", "none", *RANK_CONTAINER,
+                            "-v", f"{target}:/models:ro", "-v", f"{peer_rank}:/prepared", ident, *prepare_command(runtime, 1)])
+      stream(pair_ssh_argv() + [peer, command], f"Preparing rank 1 on {pair['host']}")
     except BaseException:
-      for waiting in sending:
-        waiting.cancel()
-      for process in running:
-        process.terminate()
+      subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
       raise
+    head.result()
 
 
 def pair_copy(runtime, pair, ident, models, target, peer_rank):
@@ -4408,8 +4325,11 @@ def pair_copy(runtime, pair, ident, models, target, peer_rank):
   say(f"Copying the model files to {pair['host']} over the link (only what it lacks)")
   pair_ssh(peer, f"mkdir -p {q(target)}")
   ssh = shlex.join(pair_ssh_argv() + ["-o", "Compression=no", "-c", "aes128-gcm@openssh.com"])
-  copy_large(peer, ssh, models, target)
-  # Everything else, and nothing the file set doesn't hold.
+  # The large files eight at a time, as one SSH stream encrypts only about 1 GB/s. The rsync after it copies the
+  # rest, anything that failed here, and removes what the file set doesn't hold.
+  subprocess.run(["bash", "-c", """cd "$1" && find . -type f -size +256M -print0 |
+    xargs -0 -P 8 -I{} rsync -a --partial --relative --out-format="  copied %n" -e "$2" {} "$3" """,
+                  "copy", models, ssh, f"{peer}:{target}/"], stdin=subprocess.DEVNULL)
   stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive", "-e", ssh,
           f"{models}/", f"{peer}:{target}/"], f"Copying the model files to {pair['host']}")
   pair_ssh(peer, f"mkdir -p {q(peer_rank)}")

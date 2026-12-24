@@ -221,7 +221,7 @@ rendezvous and NCCL sockets), ahead of Omarchy's SSH rate limit. `use` of a pair
    and drops older file sets once the new setup has started.
 
 Before that, an update that keeps its file set gives both new rank folders what the setup before it had at the runtime's
-`pair.keep` paths, as hard links (files under 1 MiB are copied), which take no disk. So each path must be safe to reuse:
+`pair.keep` paths, as hard links, which take no disk. So each path must be safe to reuse:
 the image's `prepare` checks what it finds, or the server finds it by its content, and both replace files rather than
 write into them, since the setup before still reads the same ones until the new one has started.
 

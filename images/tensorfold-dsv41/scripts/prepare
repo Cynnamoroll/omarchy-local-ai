@@ -19,14 +19,11 @@ echo "prepare: packing rank $rank's Engram tables (95 GiB, a few minutes)"
 new=$out/engram.new
 rm -rf "$new" "$out/engram" && mkdir -p "$new"
 # A layer's table each, at once: one packer waits for its reads and writes in turn.
-packers=()
 for layer in 1 14; do
   tf-dsv41-engram-pack pack "$src" "$new/$layer" --layers "$layer" --samples 1000 --rank "$rank" --world "$world" &
-  packers+=($!)
 done
-trap 'kill "${packers[@]}" 2>/dev/null || true' EXIT
-for packer in "${packers[@]}"; do wait "$packer"; done
-trap - EXIT
+wait -n
+wait -n
 mv "$new"/*/engram-l*.bin "$new/" && rm -r "$new/1" "$new/14"
 tf-dsv41-engram-pack manifest "$src" "$new"
 verify "$new"
