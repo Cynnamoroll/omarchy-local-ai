@@ -3,9 +3,9 @@
 # this machine, beside the recipe's image encoder; rank 1 is tf-dsv41 follow on the paired machine. They rendezvous over
 # the ConnectX-7 cable (TCP on master_port), where each proves the start's key to the other, and exchange a decode
 # round's activations over RoCE on both rails. Settings are the recipe's own (engine.env in the image).
-image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:de1407d8a2165a5db7dbb8f2f252d95ebe2b8f23f0e1262fff204c0c905726ee"
+image = "ghcr.io/omacom/omarchy-local-ai/tensorfold-dsv41@sha256:66e95bc995a4a2a00e40e0c32cca3e3a245b1f97e209b620b13442ee6abc4a6f"
 tier = "third-party"
-review = "reviews/tensorfold-dsv41-de1407d8a216.toml"
+review = "reviews/tensorfold-dsv41-66e95bc995a4.toml"
 port = 8888
 command = ["/opt/omarchy/serve"]
 listen = { host = "--host", port = "--port" }

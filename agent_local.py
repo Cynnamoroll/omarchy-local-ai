@@ -4328,7 +4328,7 @@ def pair_copy(runtime, pair, ident, models, target, peer_rank):
   # The large files eight at a time, as one SSH stream encrypts only about 1 GB/s. The rsync after it copies the
   # rest, anything that failed here, and removes what the file set doesn't hold.
   subprocess.run(["bash", "-c", """cd "$1" && find . -type f -size +256M -print0 |
-    xargs -0 -P 8 -I{} rsync -a --partial --relative --out-format="  copied %n" -e "$2" {} "$3" """,
+    xargs -0 -P 8 -I{} rsync -a --partial --relative --omit-dir-times --out-format="  sending %n" -e "$2" {} "$3" """,
                   "copy", models, ssh, f"{peer}:{target}/"], stdin=subprocess.DEVNULL)
   stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive", "-e", ssh,
           f"{models}/", f"{peer}:{target}/"], f"Copying the model files to {pair['host']}")
