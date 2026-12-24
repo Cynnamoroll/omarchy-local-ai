@@ -101,6 +101,21 @@ for folder, launcher_name, server, key_name in (
             and peer.stdout.decode().rstrip("\0").split("\0") == args)
 check("at least one runtime launcher is exercised", launchers_exercised > 0)
 
+# A failed encoder must still fail the unit when the engine shuts down cleanly.
+serve = Path(os.environ["ENGINE_ROOT"]) / "images/tensorfold-dsv41/scripts/serve"
+if serve.is_file():
+  with tempfile.TemporaryDirectory() as temporary:
+    tmp = Path(temporary)
+    (tmp / "encoder").write_text('for ((i=0; i<100; i++)); do [[ -e started ]] && break; sleep 0.02; done\nexit 23\n')
+    engine = tmp / "tensorfold-dsv41"
+    engine.write_text("#!/bin/bash\ntrap 'exit 0' TERM\ntouch started\nfor ((i=0; i<100; i++)); do sleep 0.02; done\n")
+    engine.chmod(0o700)
+    script = serve.read_text().replace("/opt/omarchy/engine.env", "/dev/null").replace(
+      "/opt/venv/bin/python3 /opt/omarchy/vision/vision_encoder.py", "bash encoder").replace('/dev/tcp/127.0.0.1/${TF_DSV41_VISION_ADDR##*:}', '/dev/null')
+    env = {"PATH": f"{tmp}:{os.defpath}", "TF_DSV41_VISION_ADDR": "localhost:1", "TF_DSV41_VISION_MAX_IMAGES": "1", "TF_DSV41_VISION_MAX_ROWS": "1"}
+    result = subprocess.run(["bash", "-c", script], cwd=tmp, env=env, capture_output=True, timeout=5)
+    check("an encoder crash fails the pair even if the engine exits cleanly", (tmp / "started").exists() and result.returncode != 0, result.stderr)
+
 
 runtime = {
   "image": "registry.example/test/server@sha256:" + "a" * 64,
@@ -1440,7 +1455,9 @@ pair_text = a.render_container("paired", paired, pair_rt, paired["variant"][0], 
 pair_port = a.port_for("paired")
 check("the pair unit shares the host network and publishes nothing", "Network=host" in pair_text and "PublishPort" not in pair_text)
 check("the pair unit binds its API to loopback on the model's port", f'"--host" "127.0.0.1" "--port" "{pair_port}"' in pair_text and f"127.0.0.1:{pair_port}/health" in pair_text)
-check("a pair gets its unit's longer start limit from the startup health check too", "HealthStartupRetries=500" in pair_text and "TimeoutStartSec=20m" in pair_text)
+startup_interval = int(re.search(r"HealthStartupInterval=(\d+)s", pair_text)[1])
+startup_retries = int(re.search(r"HealthStartupRetries=(\d+)", pair_text)[1])
+check("a pair's startup probes cover the entire 20-minute start limit", "TimeoutStartSec=20m" in pair_text and startup_interval * startup_retries >= 20 * 60)
 check("the pair unit mounts rank 0's inputs and reads the link from its environment file", f"models/paired/{a.rank_folder('b' * 16, 0, pair_rt)}:/prepared:ro" in pair_text and "EnvironmentFile=%h/.local/state/omarchy/agent-local/pair/paired.env" in pair_text)
 engine = a._quote(a.ENGINE)
 check("the pair unit starts and stops rank 1 with itself, run by the engine's own path",
@@ -1630,6 +1647,16 @@ for _ in range(2):
         and keyed_worker[keyed_worker.index("--secret") + 1] == "omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400"
         and keyed_worker.index("--secret") < keyed_worker.index("f" * 64))
 check("every start has its own key", pair_keys[0] != pair_keys[1])
+# A pair installed while memory was busy can first write its weights much later.
+deferred = dict(same_rt, pair=dict(same_rt["pair"], prepared_gib=196))
+a.write_pair_setup(dict(setup, runtime=deferred))
+with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom"), patch.object(a, "pair_limits"), patch.object(a, "pair_python"), \
+     patch.object(a, "peer_data_dir", return_value="/home/bob/data"), patch.object(a, "pair_ssh", return_value=SimpleNamespace(stdout="0 0")) as ssh, patch.object(a.shutil, "disk_usage") as disk:
+  disk.return_value.free = 0
+  raises("a delayed start checks local space before starting the peer", lambda: a.pair_worker_start("paired"), "this machine")
+  disk.return_value.free = 200 * 2**30
+  raises("a delayed start checks space on the peer too", lambda: a.pair_worker_start("paired"), "spark2")
+  check("neither shortage launches rank 1", not any("podman run" in call.args[1] for call in ssh.call_args_list))
 os.unlink(a.pair_setup_path("paired"))
 # What the peer is sent runs there on its own, with nothing of this engine beside it.
 def alone(peer, command, input=None, timeout=60, check=True):

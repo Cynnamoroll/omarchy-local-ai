@@ -10,19 +10,27 @@ env -u TENSORFOLD_API_KEY -u OMARCHY_LOCAL_KEY -u TF_RANK_SECRET_FILE -u LD_LIBR
   /opt/venv/bin/python3 /opt/omarchy/vision/vision_encoder.py --model /models/model --host 127.0.0.1 \
   --port "${TF_DSV41_VISION_ADDR##*:}" --max-images "$TF_DSV41_VISION_MAX_IMAGES" --max-rows "$TF_DSV41_VISION_MAX_ROWS" --idle-unload-s 60 &
 encoder=$!
+trap 'kill "$encoder" 2>/dev/null' EXIT
+trap 'exit 0' TERM INT
 for ((i = 0; i < 600; i++)); do
   (exec 3<>"/dev/tcp/127.0.0.1/${TF_DSV41_VISION_ADDR##*:}") 2>/dev/null && break
   kill -0 "$encoder" 2>/dev/null || { echo "serve: the image encoder didn't start" >&2; exit 1; }
   sleep 0.2
 done
+if (( i == 600 )); then
+  echo "serve: timed out waiting for the image encoder" >&2
+  exit 1
+fi
 tensorfold-dsv41 serve "$@" &
 engine=$!
-trap 'kill -TERM "$engine" 2>/dev/null' TERM INT
-wait -n "$engine" "$encoder"; status=$?
-# A signal interrupts the wait: let the engine finish what it's answering.
-if kill -0 "$engine" 2>/dev/null; then
-  kill -0 "$encoder" 2>/dev/null || { echo "serve: the image encoder ended" >&2; kill -TERM "$engine"; }
-  wait "$engine"; status=$?
+# On a requested stop let the engine finish what it's answering.
+trap 'kill -TERM "$engine" 2>/dev/null; wait "$engine"; exit $?' TERM INT
+wait -n -p ended "$engine" "$encoder"
+status=$?
+if [[ ${ended:-} == "$encoder" ]]; then
+  echo "serve: the image encoder ended" >&2
+  kill -TERM "$engine" 2>/dev/null
+  wait "$engine"
+  exit 1
 fi
-kill "$encoder" 2>/dev/null
 exit "$status"

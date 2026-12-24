@@ -38,10 +38,11 @@ ctx = 1048576
 peak_ram_gib = 106
 peak_gpu_gib = 106
 
+# Budget for the same 1.5M-position pool even with a shorter context.
 [[variant]]
 ctx = 262144
-peak_ram_gib = 105
-peak_gpu_gib = 105
+peak_ram_gib = 106
+peak_gpu_gib = 106
 
 [sampling]
 temperature = 1.0

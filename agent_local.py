@@ -3016,14 +3016,15 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
   for part in probe:
     _systemd_escape(part)
   probe_json = _systemd_escape(json.dumps(probe))
+  start_minutes = 20 if pair else 12
+  probe_seconds = 2
   lines += [
     # While loading, probe every 2s so the unit goes active as soon as the model
     # is ready; once it passes, the regular check takes over every 30s.
     "HealthStartupCmd=" + probe_json,
-    "HealthStartupInterval=2s",
-    # Podman stops the container after the last one: under the unit's own TimeoutStartSec, which a
-    # pair's first start, writing its prepared weights, comes near.
-    f"HealthStartupRetries={500 if pair else 300}",
+    f"HealthStartupInterval={probe_seconds}s",
+    # Even a probe refused immediately must give a pair the full 20 minutes to write its weights.
+    f"HealthStartupRetries={start_minutes * 60 // probe_seconds if pair else 300}",
     "HealthStartupSuccess=1",
     "HealthCmd=" + probe_json,
     "HealthInterval=30s",
@@ -3034,7 +3035,7 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
     "Notify=healthy",
     "",
     "[Service]",
-    f"TimeoutStartSec={20 if pair else 12}m",
+    f"TimeoutStartSec={start_minutes}m",
     f"TimeoutStopSec={STOP_TIMEOUT_SECONDS}s",
     "Restart=on-failure",
     "RestartSec=10s",
@@ -4219,6 +4220,23 @@ def prepare_setup(rid, fileset, runtime):
   run_prepare(rid, fileset_dir(rid, fileset), folder, runtime, prepare["command"], "Preparing the model's files")
 
 
+def check_pair_disk(rid, manifest, runtime, pair, peer_data):
+  fileset = manifest["fileset"]
+  local_rank = rank_dir(rid, fileset, 0, runtime=runtime)
+  ensure_dir(local_rank)
+  peer = pair["peer"]
+  q = shlex.quote
+  prepared_gib = runtime["pair"].get("prepared_gib", 0)
+  need_disk("this machine", shutil.disk_usage(local_rank).free, prepared_shortfall(local_rank, prepared_gib))
+  # Only what this setup reuses counts as already there: its file set and its generation's rank
+  # folder, not an older generation that stays until the new setup has started.
+  target, peer_rank = peer_fileset_dir(pair, rid, fileset, peer_data), rank_dir(rid, fileset, 1, peer_data, runtime)
+  base = os.path.dirname(target)
+  free, present = (pair_ssh(peer, f"mkdir -p {q(base)} && df -B1 --output=avail {q(base)} | tail -1 && du -sbc {q(target)} {q(peer_rank)} 2>/dev/null | tail -1 | cut -f1").stdout.split() + ["0", "0"])[:2]
+  need_disk(pair["host"], int(free), sum(record["size"] for record in manifest.get("files", [])) + prepared_gib * 2**30 - int(present))
+  return local_rank, target, peer_rank
+
+
 def pair_setup(rid, manifest, runtime, pair):
   """Everything both ranks read before the first start: rank 0's prepared inputs here, then the
   image, the file set and rank 1's prepared inputs on the peer."""
@@ -4232,20 +4250,9 @@ def pair_setup(rid, manifest, runtime, pair):
   # A first setup cancelled from here on still knows where its copies went.
   if load_installing(rid) is not None:
     update_installing(rid, pair=manifest["pair"])
-  local_rank = rank_dir(rid, fileset, 0, runtime=runtime)
-  ensure_dir(local_rank)
   peer = pair["peer"]
-  peer_data = peer_data_dir(pair)
   q = shlex.quote
-  # Before writing anything: the prepared files on each Spark, and the file set on the peer.
-  prepared = runtime["pair"].get("prepared_gib", 0) * 2**30
-  need_disk("this machine", shutil.disk_usage(local_rank).free, prepared_shortfall(local_rank, runtime["pair"].get("prepared_gib", 0)))
-  # Only what this setup reuses counts as already there: its file set and its generation's rank
-  # folder, not an older generation that stays until the new setup has started.
-  target, peer_rank = peer_fileset_dir(pair, rid, fileset, peer_data), rank_dir(rid, fileset, 1, peer_data, runtime)
-  base = os.path.dirname(target)
-  free, present = (pair_ssh(peer, f"mkdir -p {q(base)} && df -B1 --output=avail {q(base)} | tail -1 && du -sbc {q(target)} {q(peer_rank)} 2>/dev/null | tail -1 | cut -f1").stdout.split() + ["0", "0"])[:2]
-  need_disk(pair["host"], int(free), sum(record["size"] for record in manifest.get("files", [])) + prepared - int(present))
+  local_rank, target, peer_rank = check_pair_disk(rid, manifest, runtime, pair, peer_data_dir(pair))
   if runtime["pair"].get("prepare"):
     say("Preparing rank 0's inputs here (minutes the first time)")
     run_prepare(rid, models, local_rank, runtime, prepare_command(runtime, 0), "Preparing rank 0")
@@ -4288,12 +4295,15 @@ def pair_worker_start(rid):
   # Also here: systemd's restarts after a failure don't pass admission.
   pair_limits(pair["peer"])
   peer_data = peer_data_dir(pair)
+  spec = runtime["pair"]
+  # A writable rank may first fill its cache long after setup, including on a systemd restart.
+  if spec.get("state") and spec.get("prepared_gib"):
+    check_pair_disk(rid, manifest, runtime, pair, peer_data)
   peer_models = os.path.join(peer_data, "models", rid)
   # The copied file set as well as rank 1's inputs: the SSH sessions that wrote them are charged
   # outside the user manager's cgroup, so peer_headroom's reclaim doesn't reach their cache.
   pair_python(pair["peer"], f"drop_cache({peer_models!r}, '')", timeout=60)
   peer_headroom(pair["peer"], variant)
-  spec = runtime["pair"]
   def values(rank, side):
     return {"@RANK@": str(rank), "@WORLD@": str(spec["nodes"]), "@MASTER_ADDR@": here["addr"], "@MASTER_PORT@": str(spec["master_port"]),
             "@CTX@": str(variant["ctx"]), "@RDMA_DEVICES@": ",".join(side["hcas"]), "@GID_INDEX@": str(side["gid"]), "@SOCKET_IFNAME@": side["dev"]}
