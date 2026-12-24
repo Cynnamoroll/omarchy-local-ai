@@ -1,6 +1,6 @@
 name: Build runtime images
 
-# Builds every images/<name>/ a pull request changes, and on master also publishes it to
+# Builds every images/<name>/ a pull request changes (.github/images.py picks them), and on master also publishes it to
 # ghcr.io/omacom/omarchy-local-ai/<name>, tagged with the upstream version its Containerfile pins
 # and this workflow's run number. Publishing doesn't change what the catalog runs: the digest in
 # the run's summary still has to be pinned in the runtime, reviewed and measured (README,
@@ -11,16 +11,24 @@ on:
     paths:
       - images/**
       - .github/workflows/images.yml
+      - .github/images.json
+      - .github/images.py
   push:
     branches: [master]
     paths:
       - images/**
       - .github/workflows/images.yml
+      - .github/images.json
+      - .github/images.py
   workflow_dispatch:
     inputs:
       images:
         description: Folders under images/ to build, separated by spaces, or "all"
         default: all
+      fresh:
+        description: Rebuild every step, for the distribution's newer packages, instead of reusing finished ones
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,109 +56,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           REPO: ${{ github.repository }}
-        run: |
-          # Where each image runs decides the runner(s) it's built on; the check runs in the built image.
-          # Multi-arch images list two runners (amd64 arm64) and are merged into one manifest list on publish.
-          # Fork pull requests run on restricted profiles with no shared cache.
-          amd64=namespace-profile-linux-amd64-16x32
-          arm64=namespace-profile-linux-arm64-16x32
-          if [[ $EVENT == "pull_request" && $HEAD_REPO != "$REPO" ]]; then
-            amd64=namespace-profile-untrusted-amd64-16x32
-            arm64=namespace-profile-untrusted-arm64-apple-12x32
-          fi
-          # These run what they have just compiled for the Spark's Cortex-X925, which Namespace's ARM machines can't.
-          spark=ubuntu-24.04-arm
-          declare -A runner=(
-            [voice-lite-kokoro-cuda]=$amd64
-            [llamacpp]=$amd64 [llamacpp-inkling2]=$amd64 [gufo]=$amd64 [gufo-ds41]=$amd64 [sdcpp]=$amd64 [acestep]=$amd64 [stable-audio-3-vulkan]=$amd64
-            [stable-audio-3]="$amd64 $arm64"
-            [voice-lite]="$amd64 $arm64"
-            [voice-cuda]="$amd64 $arm64" [voice-rocm]=$amd64
-            [voice-danish-cpu]="$amd64 $arm64"
-            [sdcpp-cuda-x86]=$amd64 [acestep-cuda-x86]=$amd64 [llamacpp-cuda-x86]=$amd64 [basalt-cuda-x86]=$amd64
-            [sdcpp-cuda]=$arm64 [acestep-cuda]=$arm64 [stable-audio-3-cuda]=$arm64 [llamacpp-cuda]=$arm64 [basalt-cuda]=$arm64 [tensorfold]=$arm64
-            [tensorfold-dsv41]=$arm64 [tensorfold-dsv41-1x]=$spark [tensorfold-glm53]=$spark [tensorfold-nemotron-bolt]=$arm64 [llamacpp-hy4]=$arm64 [inkling2-exl3]=$arm64 [tensorfold-inkling2]=$arm64 [tensorfold-inkling2-small]=$arm64
-          )
-          declare -A check=(
-            [voice-lite-kokoro-cuda]="voice-server --help && python3 -c 'import onnxruntime as ort; assert \"CUDAExecutionProvider\" in ort.get_available_providers(); ort.preload_dlls(directory=\"\")'"
-            [llamacpp]="llama-server --version" [llamacpp-inkling2]="llama-server --version" [gufo]="gufo --version && command -v serve caddy" [gufo-ds41]="gufo --version && gufo diagnose --section extensions --json | grep -q deepseek41 && command -v serve caddy" [sdcpp]="command -v sd-server" [acestep]="command -v ace-server" [stable-audio-3-vulkan]="command -v sa3-server && sa3-server --help >/dev/null 2>&1"
-            [stable-audio-3]="command -v sa3-server && sa3-server --help >/dev/null && python3 -c 'import ai_edge_litert, numpy, sentencepiece' && command -v lame"
-            [voice-lite]="command -v voice-server >/dev/null && voice-server --help >/dev/null && python3 -c 'import sherpa_onnx, onnxruntime, numpy' && command -v espeak-ng >/dev/null"
-            [voice-cuda]="voice-server --help && PYTHONPATH=/usr/bin python3 -c 'import onnxruntime, sherpa_onnx, voice_gpu, torch; from transformers import pipeline; assert torch.version.cuda'"
-            [voice-rocm]="voice-server --help && PYTHONPATH=/usr/bin python3 -c 'import onnxruntime, sherpa_onnx, voice_gpu, torch; from transformers import pipeline; assert torch.version.hip'"
-            [voice-danish-cpu]="command -v espeak-ng && voice-server --help && PYTHONPATH=/usr/bin python3 -c 'import voice_cpu, sherpa_onnx; from scipy.signal import resample_poly'"
-            [sdcpp-cuda-x86]="command -v sd-server && ! ldd /usr/bin/sd-server | grep 'not found' | grep -qv 'libcuda\.so\.1'" [acestep-cuda-x86]="command -v ace-server && ! ldd /usr/bin/ace-server | grep 'not found' | grep -qv 'libcuda\.so\.1'"
-            [llamacpp-cuda-x86]="llama-server --version && ldd /usr/bin/libggml-cuda.so >/dev/null && ! ldd /usr/bin/libggml-cuda.so | grep 'not found' | grep -qv 'libcuda\.so\.1'"
-            [basalt-cuda-x86]="basalt --version && command -v basalt-serve basalt-ready && /opt/basalt/.venv/bin/python -c 'import numpy, jinja2, regex, yaml, PIL, pypdf, psutil' && ! ldd /opt/basalt/bin/basalt /opt/basalt/bin/basalt-vision | grep 'not found' | grep -qv 'libcuda\.so\.1'"
-            [basalt-cuda]="basalt --version && command -v basalt-serve basalt-ready && /opt/basalt/.venv/bin/python -c 'import numpy, jinja2, regex, yaml, PIL, pypdf, psutil' && ! ldd /opt/basalt/bin/basalt /opt/basalt/bin/basalt-vision | grep 'not found' | grep -qv 'libcuda\.so\.1'"
-            [sdcpp-cuda]="command -v sd-server" [acestep-cuda]="command -v ace-server" [stable-audio-3-cuda]="command -v sa3-server" [llamacpp-cuda]="llama-server --version && ldd /usr/bin/libggml-cuda.so >/dev/null && ! ldd /usr/bin/libggml-cuda.so | grep 'not found' | grep -qv 'libcuda\.so\.1'" [tensorfold]="command -v tensorfold-native"
-            [tensorfold-dsv41]="command -v tensorfold-native" [tensorfold-dsv41-1x]="command -v tensorfold-dsv41 && command -v tf-dsv41-engram-pack && test -s /opt/omarchy/assets/aot/aot.json && test -s /opt/omarchy/engine.env" [tensorfold-glm53]="command -v tensorfold-native"
-            [tensorfold-nemotron-bolt]="command -v tensorfold-native" [tensorfold-inkling2]="command -v tensorfold-native" [tensorfold-inkling2-small]="command -v tensorfold-native && ! ldd /opt/tensorfold/native/bin/tensorfold-native /opt/cuda/lib/libcublasLt.so.13 /opt/cuda/nccl/libnccl.so.2 /opt/tensorfold/native/lib/libtfgrammar.so /opt/tensorfold/native/lib/libturbojpeg.so.0 /opt/tensorfold/native/lib/libwebpdecoder.so.3 | grep 'not found' | grep -qv 'libcuda\.so\.1'" [llamacpp-hy4]="command -v llama-server" [inkling2-exl3]="command -v serve && python3 -c 'import exllamav3, fastapi, transformers'"
-          )
-          all=$(printf '%s\n' "$(ls images)" voice-lite-kokoro-cuda)
-          case $EVENT in
-            workflow_dispatch) [[ $WANTED == "all" ]] && names=$all || names=$WANTED ;;
-            pull_request) changed=$(git diff --name-only "$BASE" HEAD) ;;
-            push) changed=$(git diff --name-only "$BEFORE" HEAD 2>/dev/null || echo .github/workflows/images.yml) ;;
-          esac
-          if [[ $EVENT != "workflow_dispatch" ]]; then
-            if grep -qx .github/workflows/images.yml <<<"$changed"; then
-              names=$all
-            else
-              names=$(sed -n 's#^images/\([^/]*\)/.*#\1#p' <<<"$changed" | sort -u)
-              if grep -Eq '^images/voice-lite/(voice-server|voice_gpu\.py|gpu-requirements\.txt|kokoro-requirements\.txt)$' <<<"$changed"; then
-                names=$(printf '%s\n' "$names" voice-cuda voice-rocm | sort -u)
-              fi
-              if grep -Eq '^images/voice-lite/(voice-server|voice_cpu\.py|kokoro-requirements\.txt)$' <<<"$changed"; then
-                names=$(printf '%s\n' "$names" voice-danish-cpu | sort -u)
-              fi
-            fi
-          fi
-
-          if [[ $EVENT != "workflow_dispatch" ]] &&
-             grep -Eq '^images/voice-lite/(Containerfile|voice-server|requirements-cuda\.txt)$' <<<"$changed"; then
-            names=$(printf '%s\n' "$names" voice-lite-kokoro-cuda | sort -u)
-          fi
-
-          picked=()
-          for name in $names; do
-            directory=$name
-            [[ $name == voice-lite-kokoro-cuda ]] && directory=voice-lite
-            if [[ ! -d images/$directory ]]; then
-              # A folder a change removed builds nothing; one asked for by name has to exist.
-              [[ $EVENT == "workflow_dispatch" ]] && { echo "::error::no images/$name"; exit 1; }
-              continue
-            fi
-            if [[ -z ${runner[$name]:-} ]]; then
-              echo "::error file=.github/workflows/images.yml::images/$name needs a runner and a check here"
-              exit 1
-            fi
-            picked+=("$name")
-          done
-          multi=()
-          matrix=$(for name in "${picked[@]}"; do
-            read -ra runners <<<"${runner[$name]}"
-            if (( ${#runners[@]} > 1 )); then
-              for r in "${runners[@]}"; do
-                [[ $r == *arm* ]] && arch=arm64 || arch=amd64
-                jq -cn --arg name "$name" --arg runner "$r" --arg check "${check[$name]}" --arg arch "$arch" '$ARGS.named'
-              done
-            else
-              jq -cn --arg name "$name" --arg runner "${runners[0]}" --arg check "${check[$name]}" --arg arch "" '$ARGS.named'
-            fi
-          done | jq -cs '{include: .}')
-          for name in "${picked[@]}"; do
-            read -ra runners <<<"${runner[$name]}"
-            (( ${#runners[@]} > 1 )) && multi+=("$name")
-          done
-          multiarch=$(for name in "${multi[@]}"; do
-            jq -cn --arg name "$name" '$ARGS.named'
-          done | jq -cs '{include: .}')
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "any=$(( ${#picked[@]} > 0 ))" >> "$GITHUB_OUTPUT"
-          echo "multiarch=$multiarch" >> "$GITHUB_OUTPUT"
-          echo "any_multiarch=$(( ${#multi[@]} > 0 ))" >> "$GITHUB_OUTPUT"
-          echo "Building: ${picked[*]:-nothing}"
+        run: python3 .github/images.py
 
   build:
     needs: changes
@@ -163,7 +69,7 @@ jobs:
     # Build in this job's own machine. The profiles' default is one remote builder all jobs of an architecture share,
     # which stops answering when the CUDA builds run on it together.
     env:
-      BUILDX_BUILDER: default
+      BUILDX_BUILDER: cached
     concurrency:
       group: image-${{ matrix.name }}-${{ matrix.arch || 'single' }}-${{ github.ref }}
       cancel-in-progress: true
@@ -200,10 +106,32 @@ jobs:
           fi
           echo "tag=ghcr.io/omacom/omarchy-local-ai/$NAME:$version-$RUN" >> "$GITHUB_OUTPUT"
 
+      # Finished build steps are kept in the registry between runs, master's apart from branches', and read from both.
+      # A fork's token can only read, so a fork can't write what a published image is built from.
+      - name: Set up the build cache
+        id: cache
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          NAME: ${{ matrix.name }}
+          TRUSTED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          MASTER: ${{ github.ref == 'refs/heads/master' }}
+          FRESH: ${{ inputs.fresh || false }}
+        run: |
+          docker buildx create --name cached --driver docker-container
+          echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin || true
+          ref=ghcr.io/omacom/omarchy-local-ai/build-cache:$NAME-$(uname -m)
+          [[ $MASTER == true ]] && own=$ref-master || own=$ref-branch
+          {
+            [[ $FRESH == true ]] && echo "from=--no-cache" || echo "from=--cache-from type=registry,ref=$ref-master --cache-from type=registry,ref=$ref-branch"
+            [[ $TRUSTED != true ]] || echo "to=--cache-to type=registry,ref=$own,mode=max,compression=zstd,ignore-error=true"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build
         env:
           TAG: ${{ steps.name.outputs.tag }}
           NAME: ${{ matrix.name }}
+          CACHE: ${{ steps.cache.outputs.from }} ${{ steps.cache.outputs.to }}
           SOURCE: https://github.com/${{ github.repository }}
           REVISION: ${{ github.sha }}
         run: |
@@ -215,7 +143,8 @@ jobs:
           fi
           context="images/$directory"
           case $NAME in voice-cuda|voice-rocm|voice-danish-cpu) context=images ;; esac
-          docker buildx build --pull --load --provenance=false "${target[@]}" -t "$TAG" -f "images/$directory/Containerfile" \
+          read -ra cache <<<"$CACHE"
+          docker buildx build --pull --load --provenance=false "${cache[@]}" "${target[@]}" -t "$TAG" -f "images/$directory/Containerfile" \
             --label org.opencontainers.image.source="$SOURCE" \
             --label org.opencontainers.image.revision="$REVISION" "$context"
 
