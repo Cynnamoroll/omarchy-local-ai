@@ -11,6 +11,7 @@ export XDG_CONFIG_HOME="$HOME/.config"
 python3 -I <<'PY'
 import copy
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -3997,6 +3998,25 @@ raises("a missing voice language has no English fallback",
 voice_cpu_rows = {row["id"]: row for row in a.recipe_listing(voice_cat, cpu_only_profile)}
 check("recipe_listing marks the cpu voice pick as best and available on a CPU-only machine",
       voice_cpu_rows["parakeet-kokoro-voice"]["available"] and voice_cpu_rows["parakeet-kokoro-voice"]["best"], repr(voice_cpu_rows))
+
+# The images a change builds in CI.
+workflows = Path(os.environ["ENGINE_ROOT"]) / ".github"
+if (workflows / "images.py").is_file():
+  spec = importlib.util.spec_from_file_location("ci_images", workflows / "images.py")
+  ci = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(ci)
+  ci_table = json.loads((workflows / "images.json").read_text())
+  folders = {path.name for path in (workflows.parent / "images").iterdir() if path.is_dir()}
+  check("CI has runners and a check for every image, and no others", folders == {ci.folder(name) for name in ci_table}
+        and all(row["check"] and row["runners"] and set(row["runners"]) <= set(ci.RUNNERS) for row in ci_table.values()), repr(folders ^ set(ci_table)))
+  check("a change to one image builds that image", ci.changed_images(["images/gufo/Containerfile", "README.md"], ci_table, ci_table) == {"gufo"})
+  check("a change to a file other images take builds them too", ci.changed_images(["images/voice-lite/voice_cpu.py"], ci_table, ci_table) == {"voice-lite", "voice-danish-cpu"})
+  edited = dict(ci_table, sdcpp=dict(ci_table["sdcpp"], check="old"))
+  check("a change to one image's runners or check builds that image", ci.changed_images([ci.TABLE], ci_table, edited) == {"sdcpp"})
+  check("a change to the workflow builds the sample, not everything", ci.changed_images([".github/workflows/images.yml"], ci_table, ci_table) == set(ci.SAMPLE) <= set(ci_table))
+  jobs, joined = ci.matrices({"voice-lite", "gufo"}, ci_table, ci.FORK_RUNNERS)
+  check("a multi-arch image builds per architecture and is joined, on a fork's own machines", [job["arch"] for job in jobs] == ["", "amd64", "arm64"]
+        and joined == [{"name": "voice-lite"}] and all("untrusted" in job["runner"] for job in jobs), repr(jobs))
 
 # Every image that puts Caddy in front of a server runs under a read-only root without TLS:
 # its Caddyfile must turn off admin, auto HTTPS, config persistence and storage cleaning, or
