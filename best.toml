@@ -149,7 +149,7 @@ da = ["edda-supertonic-voice-gb10"]
 
 # Two DGX Sparks cabled through their ConnectX-7 ports: the pair's own class, tried before either Spark's own.
 # DeepSeek V4.1 Flash decodes nearly twice as fast as GLM-5.3 Flash, leads it in every coding category and holds 1M
-# tokens. GLM-5.3, which needs 15 GiB less on each Spark and writes code edits a little faster, stays on offer behind it.
+# tokens. GLM-5.3, which needs 15 GiB less on each Spark, stays on offer behind it.
 # Voice takes the single Spark's list.
 [[class]]
 gpu = "nvidia-gb10-pair"
