@@ -31,7 +31,7 @@ files = ["model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors",
 dest = "engram"
 
 # Each rank holds 99.3 GiB of weights, and with its KV pool (2.6 GiB for 1.5M positions), CUDA graphs and workspaces
-# about 106 GiB once loaded at the full 1M window. With Omarchy in Tiny, 6.6 GiB stayed available on the head through the
+# about 106 GiB once loaded at the full 1M window. With Omarchy in Tiny, 6.7 GiB stayed available on the head through the
 # benchmark, a 131K-token prompt and four streams at once.
 [[variant]]
 ctx = 1048576

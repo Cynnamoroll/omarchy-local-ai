@@ -1647,6 +1647,9 @@ for _ in range(2):
         and keyed_worker[keyed_worker.index("--secret") + 1] == "omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400"
         and keyed_worker.index("--secret") < keyed_worker.index("f" * 64))
 check("every start has its own key", pair_keys[0] != pair_keys[1])
+with patch.object(a, "pair_ssh") as ssh:
+  a.pair_worker_stop("paired")
+check("stopping rank 1 stays within the unit's own stop limit", 0 < int(re.search(r"podman stop -t (\d+) ", ssh.call_args.args[1])[1]) <= a.STOP_TIMEOUT_SECONDS // 2, repr(ssh.call_args))
 # A pair installed while memory was busy can first write its weights much later.
 deferred = dict(same_rt, pair=dict(same_rt["pair"], prepared_gib=196))
 a.write_pair_setup(dict(setup, runtime=deferred))

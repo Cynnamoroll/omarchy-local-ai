@@ -4345,7 +4345,9 @@ def pair_worker_stop(rid):
   setup = manifest.get("pair")
   if not setup:
     return
-  pair_ssh(setup["peer"], f"podman stop -t 30 {shlex.quote(worker_name(rid))}", timeout=90, check=False)
+  # Rank 0 is gone by now, so there's nothing to finish, and a rank that's still waiting for it can ignore the
+  # signal: well within the unit's own TimeoutStopSec, or systemd calls the stop failed.
+  pair_ssh(setup["peer"], f"podman stop -t {STOP_TIMEOUT_SECONDS // 3} {shlex.quote(worker_name(rid))}", timeout=90, check=False)
 
 
 def pair_remove(manifest, local_only=False):
