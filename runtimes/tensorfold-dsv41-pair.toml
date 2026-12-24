@@ -32,8 +32,11 @@ secret = "TF_RANK_SECRET_FILE"
 # Each rank's share of Engram's tables, packed as the engine reads them (/opt/omarchy/prepare in the image).
 prepare = ["/opt/omarchy/prepare", "@RANK@", "@WORLD@"]
 prepared_gib = 196
+# What an update keeps of them: the tables, which prepare checks again, and the weights and checkpoint checksums, which
+# the engine finds by their content.
+keep = ["engram", "weights", ".cache/tensorfold/file-digests"]
 # Each rank's folder is writable while serving, for the weights as the engine lays them out in memory (about 100 GiB).
-# The first start writes them and later ones read them, which is most of a start's time. An image update starts afresh.
+# The first start writes them and later ones read them, which is most of a start's time.
 state = "/state"
 # Rank 1, with the image's own settings.
 worker = ["/opt/omarchy/follow"]
