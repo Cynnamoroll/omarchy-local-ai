@@ -38,7 +38,7 @@ def changed_images(changed, table, before):
   if SHARED & set(changed) or (TABLE in changed and before is None):
     names.update(SAMPLE)
   if TABLE in changed and before is not None:
-    names.update(name for name in table if table[name] != before.get(name))
+    names.update(name for name in table.keys() | before.keys() if table.get(name) != before.get(name))
   return names
 
 
@@ -73,7 +73,7 @@ def main():
       sys.exit(f"::error::no images/{missing[0]}")
   else:
     base = env["BASE"] if event == "pull_request" else env["BEFORE"]
-    diff = git("diff", "--name-only", base, "HEAD")
+    diff = git("diff", "--no-renames", "--name-only", base, "HEAD")
     if diff.returncode:
       # Nothing to compare with, as after a forced push.
       names = everything

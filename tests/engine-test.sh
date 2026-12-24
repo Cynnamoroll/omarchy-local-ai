@@ -4013,6 +4013,10 @@ if (workflows / "images.py").is_file():
   check("a change to a file other images take builds them too", ci.changed_images(["images/voice-lite/voice_cpu.py"], ci_table, ci_table) == {"voice-lite", "voice-danish-cpu"})
   edited = dict(ci_table, sdcpp=dict(ci_table["sdcpp"], check="old"))
   check("a change to one image's runners or check builds that image", ci.changed_images([ci.TABLE], ci_table, edited) == {"sdcpp"})
+  removed = ci_table.copy()
+  del removed["voice-lite-kokoro-cuda"]
+  check("removing a row still selects the image for the missing runner check",
+        ci.changed_images([ci.TABLE], removed, ci_table) == {"voice-lite-kokoro-cuda"})
   check("a change to the workflow builds the sample, not everything", ci.changed_images([".github/workflows/images.yml"], ci_table, ci_table) == set(ci.SAMPLE) <= set(ci_table))
   jobs, joined = ci.matrices({"voice-lite", "gufo"}, ci_table, ci.FORK_RUNNERS)
   check("a multi-arch image builds per architecture and is joined, on a fork's own machines", [job["arch"] for job in jobs] == ["", "amd64", "arm64"]
