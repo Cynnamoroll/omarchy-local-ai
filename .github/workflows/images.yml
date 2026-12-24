@@ -346,7 +346,8 @@ jobs:
             docker push "$TAG-$ARCH"
           else
             docker push "$TAG"
-            digest=$(docker buildx imagetools inspect "$TAG" --format '{{.Manifest.Digest}}')
+            # Buildx before 0.33 prints the whole record here, not only its digest.
+            digest=$(docker buildx imagetools inspect "$TAG" --format '{{.Manifest.Digest}}' | grep -om1 'sha256:[0-9a-f]*')
             image="ghcr.io/omacom/omarchy-local-ai/$NAME@$digest"
             {
               echo "Published \`$TAG\`. To run it, pin it in its runtime under \`runtimes/\`, then review and measure it:"
@@ -383,7 +384,7 @@ jobs:
           tag="ghcr.io/omacom/omarchy-local-ai/$NAME:$version-$RUN"
           echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           docker buildx imagetools create -t "$tag" "$tag-amd64" "$tag-arm64"
-          digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}' | grep -om1 'sha256:[0-9a-f]*')
           image="ghcr.io/omacom/omarchy-local-ai/$NAME@$digest"
           {
             echo "Published multi-arch \`$tag\` (amd64 + arm64). To run it, pin it in its runtime under \`runtimes/\`, then review and measure it:"
