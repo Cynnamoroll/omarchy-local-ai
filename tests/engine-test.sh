@@ -11,6 +11,7 @@ export XDG_CONFIG_HOME="$HOME/.config"
 python3 -I <<'PY'
 import copy
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -99,6 +100,21 @@ for folder, launcher_name, server, key_name in (
       check(f"{folder} starts the peer without a key", peer.returncode == 0
             and peer.stdout.decode().rstrip("\0").split("\0") == args)
 check("at least one runtime launcher is exercised", launchers_exercised > 0)
+
+# A failed encoder must still fail the unit when the engine shuts down cleanly.
+serve = Path(os.environ["ENGINE_ROOT"]) / "images/tensorfold-dsv41/scripts/serve"
+if serve.is_file():
+  with tempfile.TemporaryDirectory() as temporary:
+    tmp = Path(temporary)
+    (tmp / "encoder").write_text('for ((i=0; i<100; i++)); do [[ -e started ]] && break; sleep 0.02; done\nexit 23\n')
+    engine = tmp / "tensorfold-dsv41"
+    engine.write_text("#!/bin/bash\ntrap 'exit 0' TERM\ntouch started\nfor ((i=0; i<100; i++)); do sleep 0.02; done\n")
+    engine.chmod(0o700)
+    script = serve.read_text().replace("/opt/omarchy/engine.env", "/dev/null").replace(
+      "/opt/venv/bin/python3 /opt/omarchy/vision/vision_encoder.py", "bash encoder").replace('/dev/tcp/127.0.0.1/${TF_DSV41_VISION_ADDR##*:}', '/dev/null')
+    env = {"PATH": f"{tmp}:{os.defpath}", "TF_DSV41_VISION_ADDR": "localhost:1", "TF_DSV41_VISION_MAX_IMAGES": "1", "TF_DSV41_VISION_MAX_ROWS": "1"}
+    result = subprocess.run(["bash", "-c", script], cwd=tmp, env=env, capture_output=True, timeout=5)
+    check("an encoder crash fails the pair even if the engine exits cleanly", (tmp / "started").exists() and result.returncode != 0, result.stderr)
 
 
 runtime = {
@@ -1384,6 +1400,11 @@ if generator:
   check("Quadlet keeps internal network and container restrictions", option("--network", "omarchy-agent-local") and "--read-only" in argv and option("--cap-drop", "all") and option("--security-opt", "no-new-privileges"), exec_line)
   check("Quadlet publishes only the loopback endpoint", option("--publish", f"127.0.0.1:{a.port_for('model')}:8080"), exec_line)
   check("hostile server argument survives Quadlet as one argument", hostile in argv, repr(argv))
+  # What the unit's stop timeout has to hold: podman rm, at podman's own stop timeout, 10s by default.
+  stop_execs = [line for line in result.stdout.splitlines() if line.startswith("ExecStop=")]
+  check("Quadlet carries the stop timeout to the service, which stops through podman rm at podman's own stop timeout",
+        f"TimeoutStopSec={a.STOP_TIMEOUT_SECONDS}s" in result.stdout.splitlines() and len(stop_execs) == 1 and " rm " in stop_execs[0]
+        and not re.search(r"\s(-t|--time)\b", stop_execs[0]) and "--stop-timeout" not in exec_line, result.stdout)
 else:
   skip("Quadlet parser unavailable: Podman generator is not installed")
 
@@ -1434,6 +1455,9 @@ pair_text = a.render_container("paired", paired, pair_rt, paired["variant"][0], 
 pair_port = a.port_for("paired")
 check("the pair unit shares the host network and publishes nothing", "Network=host" in pair_text and "PublishPort" not in pair_text)
 check("the pair unit binds its API to loopback on the model's port", f'"--host" "127.0.0.1" "--port" "{pair_port}"' in pair_text and f"127.0.0.1:{pair_port}/health" in pair_text)
+startup_interval = int(re.search(r"HealthStartupInterval=(\d+)s", pair_text)[1])
+startup_retries = int(re.search(r"HealthStartupRetries=(\d+)", pair_text)[1])
+check("a pair's startup probes cover the entire 20-minute start limit", "TimeoutStartSec=20m" in pair_text and startup_interval * startup_retries >= 20 * 60)
 check("the pair unit mounts rank 0's inputs and reads the link from its environment file", f"models/paired/{a.rank_folder('b' * 16, 0, pair_rt)}:/prepared:ro" in pair_text and "EnvironmentFile=%h/.local/state/omarchy/agent-local/pair/paired.env" in pair_text)
 engine = a._quote(a.ENGINE)
 check("the pair unit starts and stops rank 1 with itself, run by the engine's own path",
@@ -1510,6 +1534,39 @@ with patch.object(a, "systemctl") as reloaded:
   second = a.repair_unit_hooks()
 check("an older unit's After=graphical-session.target ordering is stripped once",
       first == ["paired"] and second == [] and a._read(a.quadlet_path("paired")) == pair_text.strip() and reloaded.call_count == 1, repr((first, second)))
+# A unit without a stop timeout takes the user manager's, 2s on Omarchy: too short for a server to
+# let go of its memory, so the stop ends as a timeout. Each unit sets its own, past the 10s podman
+# gives the server before killing it. Units older engines wrote get it once; one that sets its own
+# keeps it.
+stop_line = f"TimeoutStopSec={a.STOP_TIMEOUT_SECONDS}s\n"
+for unit_kind, rendered in (("paired", pair_text), ("single", a.render_container("demo", recipe, runtime, variant, {"model": "model"}, gpu, "b" * 16))):
+  service_section = rendered.split("\n[Service]\n", 1)[1]
+  check(f"a {unit_kind} model's unit sets a 30s stop timeout in its [Service] section, past podman's own 10s",
+        stop_line == "TimeoutStopSec=30s\n" and stop_line in service_section and "\n[" not in service_section
+        and rendered.count("TimeoutStopSec") == 1 and "StopTimeout" not in rendered, rendered)
+a.write_atomic(a.quadlet_path("paired"), pair_text.replace(stop_line, "", 1))
+with patch.object(a, "systemctl") as reloaded:
+  first = a.repair_unit_hooks()
+  second = a.repair_unit_hooks()
+check("an older unit without a stop timeout is given one once, and the rest left as it was",
+      first == ["paired"] and second == [] and a._read(a.quadlet_path("paired")) == pair_text.strip()
+      and [call.args for call in reloaded.call_args_list] == [("daemon-reload",)], repr((first, second, reloaded.call_args_list)))
+for own_timeout in ("TimeoutStopSec=45s\n", "TimeoutStopSec = 2min\n", "TimeoutStopSec=infinity\n"):
+  customized = pair_text.replace(stop_line, own_timeout, 1)
+  a.write_atomic(a.quadlet_path("paired"), customized)
+  with patch.object(a, "systemctl") as reloaded:
+    first = a.repair_unit_hooks()
+  check(f"a unit's own {own_timeout.strip()} is kept, and nothing reloaded",
+        first == [] and a._read(a.quadlet_path("paired")) == customized.strip() and not reloaded.called, repr(first))
+# A unit whose [Service] no longer opens with the start timeout still gets its stop timeout.
+bare = pair_text.replace(stop_line, "", 1).replace("TimeoutStartSec=20m\n", "", 1)
+a.write_atomic(a.quadlet_path("paired"), bare)
+with patch.object(a, "systemctl"):
+  first = a.repair_unit_hooks()
+  second = a.repair_unit_hooks()
+check("a unit without a start timeout is given its stop timeout under [Service] once",
+      first == ["paired"] and second == [] and bare != pair_text.replace(stop_line, "", 1)
+      and a._read(a.quadlet_path("paired")) == bare.replace("\n[Service]\n", "\n[Service]\n" + stop_line, 1).strip(), repr((first, second)))
 # Under the lock: refresh leaves the units alone while another command holds it, as an update may be
 # replacing one, and repairs them once it's free.
 a.write_atomic(a.quadlet_path("paired"), pair_text.replace(f"{engine} ", "/usr/bin/env omarchy-models "))
@@ -1564,7 +1621,59 @@ check("rank 1 starts on the peer as its user, with the head's command and the sa
       and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}:/models:ro" in worker
       and f"/home/bob/.local/state/omarchy/agent-local/data/models/paired/{'e' * 16}.rank1:/state" in worker
       and worker[worker.index("f" * 64) + 1:][:2] == ["server", "serve"] and worker[-4:] == ["--host", "127.0.0.1", "--port", str(a.port_for("paired"))], repr(worker))
+# A runtime whose ranks prove a key to each other gets a new one at every start, in both secret stores only.
+keyed_rt = dict(same_rt, pair=dict(same_rt["pair"], secret="TF_RANK_SECRET_FILE"))
+check("a paired runtime may name the variable of its ranks' key file", not a.validate_runtime("keyed", keyed_rt), "\n".join(a.validate_runtime("keyed", keyed_rt)))
+for bad_secret in ("OMARCHY_LOCAL_KEY", "NCCL_SOCKET_IFNAME", "TF_RANK", "not a name", 5):
+  check(f"but not {bad_secret!r}", any("pair.secret" in error for error in a.validate_runtime("keyed", dict(same_rt, pair=dict(same_rt["pair"], secret=bad_secret)))))
+keyed_text = a.render_container("paired", paired, keyed_rt, paired["variant"][0], {"model": "model"}, pair_gpu, "b" * 16)
+check("rank 0 mounts the pair's key, and an unkeyed pair none", "Secret=omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400\n" in keyed_text and "omarchy-pair-key" not in same_text)
+a.write_pair_setup(dict(setup, runtime=keyed_rt))
+pair_keys = []
+for _ in range(2):
+  with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom"), patch.object(a, "pair_ssh") as ssh, patch.object(a, "pair_limits"), patch.object(a, "pair_python"), \
+       patch.object(a, "peer_data_dir", return_value="/home/bob/data"), patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0, stderr="")) as stored:
+    a.pair_worker_start("paired")
+  pair_keys.append(stored.call_args.kwargs["input"])
+  secret_call, start_call = ssh.call_args_list
+  check("both machines store the same key, before rank 1 starts", secret_call.kwargs["input"] == pair_keys[-1] and len(pair_keys[-1]) == 64
+        and stored.call_args.args[0] == ["podman", "secret", "create", "omarchy-agent-local-key-pair-paired", "-"]
+        and secret_call.args[1].endswith("; podman secret create omarchy-agent-local-key-pair-paired -"))
+  check("each drops the last start's key first, without needing one", stored.call_args_list[-2].args[0] == ["podman", "secret", "rm", "omarchy-agent-local-key-pair-paired"]
+        and secret_call.args[1].startswith("podman secret rm omarchy-agent-local-key-pair-paired >/dev/null 2>&1; "))
+  keyed_worker, keyed_head = shlex.split(start_call.args[1]), Path(a.pair_env_path("paired")).read_text()
+  check("the key itself is in no command or environment file, only its path", pair_keys[-1] not in start_call.args[1] + keyed_head
+        and "TF_RANK_SECRET_FILE=/tmp/omarchy-pair-key" in keyed_worker and "TF_RANK_SECRET_FILE=/tmp/omarchy-pair-key\n" in keyed_head
+        and keyed_worker[keyed_worker.index("--secret") + 1] == "omarchy-agent-local-key-pair-paired,type=mount,target=/tmp/omarchy-pair-key,mode=0400"
+        and keyed_worker.index("--secret") < keyed_worker.index("f" * 64))
+check("every start has its own key", pair_keys[0] != pair_keys[1])
+with patch.object(a, "pair_ssh") as ssh:
+  a.pair_worker_stop("paired")
+check("stopping rank 1 stays within the unit's own stop limit", 0 < int(re.search(r"podman stop -t (\d+) ", ssh.call_args.args[1])[1]) <= a.STOP_TIMEOUT_SECONDS // 2, repr(ssh.call_args))
+# A pair installed while memory was busy can first write its weights much later.
+deferred = dict(same_rt, pair=dict(same_rt["pair"], prepared_gib=196))
+a.write_pair_setup(dict(setup, runtime=deferred))
+with patch.object(a, "pair_link", return_value=(here, there)), patch.object(a, "peer_headroom"), patch.object(a, "pair_limits"), patch.object(a, "pair_python"), \
+     patch.object(a, "peer_data_dir", return_value="/home/bob/data"), patch.object(a, "pair_ssh", return_value=SimpleNamespace(stdout="0 0")) as ssh, patch.object(a.shutil, "disk_usage") as disk:
+  disk.return_value.free = 0
+  raises("a delayed start checks local space before starting the peer", lambda: a.pair_worker_start("paired"), "this machine")
+  disk.return_value.free = 200 * 2**30
+  raises("a delayed start checks space on the peer too", lambda: a.pair_worker_start("paired"), "spark2")
+  check("neither shortage launches rank 1", not any("podman run" in call.args[1] for call in ssh.call_args_list))
 os.unlink(a.pair_setup_path("paired"))
+# What the peer is sent runs there on its own, with nothing of this engine beside it.
+def alone(peer, command, input=None, timeout=60, check=True):
+  return a.subprocess.run(shlex.split(command), input=input, capture_output=True, text=True, timeout=timeout, env=dict(os.environ, PATH=f"{peer_bin}:{os.environ['PATH']}"))
+peer_bin = Path(a.data_dir(), "peer-bin")
+peer_bin.mkdir(parents=True)
+(peer_bin / "nvidia-smi").write_text("#!/bin/sh\necho 'NVIDIA GB10'\n")
+(peer_bin / "nvidia-smi").chmod(0o755)
+with patch.object(a, "pair_ssh", side_effect=alone) as sent:
+  try:
+    peer_node = a.pair_python("bob@10.99.1.2", "node()")
+  except ValueError:
+    peer_node = {"error": alone("", *sent.call_args.args[1:], **sent.call_args.kwargs).stderr[-300:]}
+check("the peer's node() runs with only what it's sent", peer_node.get("gpu") == "NVIDIA GB10" and peer_node.get("ram_total", 0) > 0 and peer_node.get("ram_free", 0) > 0, repr(peer_node))
 # Setup copies the image (only when the peer lacks it) and the file set, and makes both ranks' state folders.
 ran = []
 def fake_run(argv, **kwargs):
@@ -1633,6 +1742,8 @@ with patch.object(a.subprocess, "run", return_value=SimpleNamespace(returncode=0
   a.pair_remove({"recipe_id": "paired", "pair": {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob", "image_id": "c" * 64}})
 check("remove stops a prepare a cancelled setup left running, here and on the peer",
       any(call.args[0] == ["podman", "rm", "-f", a.prepare_name("paired", 0)] for call in local.call_args_list) and a.prepare_name("paired", 1) in remote.call_args.args[1])
+check("remove deletes the peer's containers one at a time, as Podman 4.9 removes none when one of them is gone",
+      all(f"podman rm -f {name} >" in remote.call_args.args[1] for name in (a.worker_name("paired"), a.prepare_name("paired", 1))), remote.call_args.args[1])
 check("the pair unit keeps the container restrictions", all(line in pair_text for line in ("ReadOnly=true", "DropCapability=all", "NoNewPrivileges=true", "AddDevice=/dev/infiniband")))
 if generator:
   quadlets = Path(a.quadlet_dir())
@@ -4230,6 +4341,29 @@ check("model_record and status_record forward catalog to start_fit for partial m
       mr_row["fits"] is True
       and sr["models"]["inkling-2-mini-llamacpp"]["fits"] is True,
       repr((mr_row["fits"], sr["models"]["inkling-2-mini-llamacpp"]["fits"])))
+
+# The images a change builds in CI.
+workflows = Path(os.environ["ENGINE_ROOT"]) / ".github"
+if (workflows / "images.py").is_file():
+  spec = importlib.util.spec_from_file_location("ci_images", workflows / "images.py")
+  ci = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(ci)
+  ci_table = json.loads((workflows / "images.json").read_text())
+  folders = {path.name for path in (workflows.parent / "images").iterdir() if path.is_dir()}
+  check("CI has runners and a check for every image, and no others", folders == {ci.folder(name) for name in ci_table}
+        and all(row["check"] and row["runners"] and set(row["runners"]) <= set(ci.RUNNERS) for row in ci_table.values()), repr(folders ^ set(ci_table)))
+  check("a change to one image builds that image", ci.changed_images(["images/gufo/Containerfile", "README.md"], ci_table, ci_table) == {"gufo"})
+  check("a change to a file other images take builds them too", ci.changed_images(["images/voice-lite/voice_cpu.py"], ci_table, ci_table) == {"voice-lite", "voice-danish-cpu"})
+  edited = dict(ci_table, sdcpp=dict(ci_table["sdcpp"], check="old"))
+  check("a change to one image's runners or check builds that image", ci.changed_images([ci.TABLE], ci_table, edited) == {"sdcpp"})
+  removed = ci_table.copy()
+  del removed["voice-lite-kokoro-cuda"]
+  check("removing a row still selects the image for the missing runner check",
+        ci.changed_images([ci.TABLE], removed, ci_table) == {"voice-lite-kokoro-cuda"})
+  check("a change to the workflow builds the sample, not everything", ci.changed_images([".github/workflows/images.yml"], ci_table, ci_table) == set(ci.SAMPLE) <= set(ci_table))
+  jobs, joined = ci.matrices({"voice-lite", "gufo"}, ci_table, ci.FORK_RUNNERS)
+  check("a multi-arch image builds per architecture and is joined, on a fork's own machines", [job["arch"] for job in jobs] == ["", "amd64", "arm64"]
+        and joined == [{"name": "voice-lite"}] and all("untrusted" in job["runner"] for job in jobs), repr(jobs))
 
 # Every image that puts Caddy in front of a server runs under a read-only root without TLS:
 # its Caddyfile must turn off admin, auto HTTPS, config persistence and storage cleaning, or

@@ -154,6 +154,12 @@ flag for a retry. Autostart cannot be enabled before that first checked start.
 models. Image models are set up, started and stopped like any other, but never become `last`,
 the agents' default or an overlay, pi provider or tailnet share.
 
+Each model unit sets `TimeoutStopSec=30s`. Without it the unit takes the user manager's default,
+which Omarchy lowers to 2s: less than a server needs to release its memory, so a stop would time
+out and be recorded as a failure. The stop is `podman rm`, which waits Podman's own stop timeout, 10s
+by default, between SIGTERM and SIGKILL, and 30s holds that and the container's removal. `refresh`
+and `start` add the timeout to units an older engine wrote, and leave alone one a unit already sets.
+
 A model that failed to start, or stopped on its own, keeps its reason as its `error` until its
 next start. `dismiss <recipe>` forgets it sooner, and resets the failed unit: the panel runs it
 once the model's logs have been opened, so an error that has been read leaves the model's line.
@@ -216,7 +222,10 @@ The head unit runs rank 0. Its `ExecStartPre` (`link-worker start`) reads the li
 it is now (each side's netdev, address, RoCE devices and the RoCE v2 GID index of its
 IPv4 address), checks the peer's free memory, writes the unit's environment file and
 starts rank 1 on the peer as `omarchy-agent-local-model-<recipe>-rank1`; its
-`ExecStopPost` stops it. Start, stop and the panel treat the pair as one model.
+`ExecStopPost` stops it. A runtime whose ranks prove a
+key to each other names the variable that holds its path in `[pair] secret`: every start
+puts a new key in both machines' Podman secret stores, mounted at that path in each rank.
+Start, stop and the panel treat the pair as one model.
 Admission checks free memory on both machines. `remove` also removes the peer's
 container, files and, when no other paired recipe uses it, its image; while the peer
 can't be reached it fails before deleting anything, so it can run again, unless
