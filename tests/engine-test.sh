@@ -4154,41 +4154,61 @@ with (patch.object(a, "free_memory", side_effect=dual_nv_free({"GPU-4090": 6.0, 
         and rows_smaller["dual-text"]["context"] == 65536,
         repr(rows_smaller["dual-text"]))
 
-# Local model VRAM held on the primary card counts as reclaimable room, keeping placement on primary.
+# Immediately free VRAM on the secondary card beats reclaimable VRAM held by running local models
+# on the primary card, so cmd_use activates immediately on the secondary instead of leaving the
+# model installed and stopped on the primary.
+held_on_primary = lambda g: 16.0 if g["nvidia_uuid"] == "GPU-4090" else 0.0
 with (patch.object(a, "free_memory", side_effect=dual_nv_free(busy_primary_vram)),
-      patch.object(a, "local_held_vram_gib", side_effect=lambda g: 16.0 if g["nvidia_uuid"] == "GPU-4090" else 0.0)):
-  check("VRAM held by local models on the primary card counts as room and keeps placement on primary",
-        a.recipe_gpu(dual_nv_profile, dual_nv_music, runtime=dual_nv_rt) == nv_4090)
+      patch.object(a, "local_held_vram_gib", side_effect=held_on_primary)):
+  check("immediately free VRAM on the secondary card beats reclaimable local-held VRAM on the primary",
+        a.recipe_gpu(dual_nv_profile, dual_nv_music, runtime=dual_nv_rt) == nv_3080ti
+        and a.recipe_gpu(dual_nv_profile, dual_nv_image, runtime=dual_nv_rt) == nv_3080ti)
 
-# End-to-end cmd_use without --gpu places onto the secondary card and activates it there.
+# When neither discrete card has enough currently free VRAM, reclaimable room (free + held) on the
+# primary still beats a card that cannot fit even after stopping models.
+with (patch.object(a, "free_memory", side_effect=dual_nv_free({"GPU-4090": 6.0, "GPU-3080TI": 6.0})),
+      patch.object(a, "local_held_vram_gib", side_effect=held_on_primary)):
+  check("when neither discrete card has immediate free VRAM, reclaimable room on the primary wins",
+        a.recipe_gpu(dual_nv_profile, dual_nv_music, runtime=dual_nv_rt) == nv_4090
+        and a.recipe_gpu(dual_nv_profile, dual_nv_image, runtime=dual_nv_rt) == nv_4090)
+
+# End-to-end cmd_use without --gpu places onto the secondary card and activates it there, both when
+# primary VRAM is held by non-local apps and when it is held by running local models.
 activated_gpus = []
 def record_activate(manifest, recipe, runtime, gpu, key, catalog, profile, replace_running=True):
   activated_gpus.append((manifest["recipe_id"], manifest["gpu"], manifest["variant"]["peak_gpu_gib"], gpu["nvidia_uuid"], a.device_lines(runtime, gpu)))
   manifest["observed"] = {"load_seconds": 1.0, "ram_used_gib": 4.0, "gpu_used_gib": manifest["variant"]["peak_gpu_gib"]}
 
-with (patch.object(a, "load_catalog", return_value=dual_nv_cat),
-      patch.object(a, "machine_profile", return_value=dual_nv_profile),
-      patch.object(a, "free_memory", side_effect=dual_nv_free(busy_primary_vram)),
-      patch.object(a, "local_held_vram_gib", return_value=0.0),
-      patch.object(a, "reclaim_page_cache"),
-      patch.object(a, "preflight"),
-      patch.object(a, "build_artifacts", return_value=([], {"model": "model.gguf"})),
-      patch.object(a, "materialize", return_value="a" * 16),
-      patch.object(a, "ensure_image"),
-      patch.object(a, "ensure_key", return_value="test-key"),
-      patch.object(a, "unit_active", return_value=False),
-      patch.object(a, "activate", side_effect=record_activate),
-      patch.object(a, "refresh_list_cache"),
-      patch.object(a, "write_status"),
-      patch.object(a, "prune_filesets")):
-  use_rc = a.cmd_use(["dual-image"])
-  placed_manifest = a.load_model("dual-image")
-  Path(a.model_manifest_path("dual-image")).unlink(missing_ok=True)
-  check("cmd_use without --gpu places onto the fitting secondary discrete card and selects its fitting variant",
-        use_rc == 0
-        and activated_gpus == [("dual-image", "nvidia-rtx3080-ti", 8, "GPU-3080TI", ["AddDevice=nvidia.com/gpu=GPU-3080TI"])]
-        and placed_manifest is not None and placed_manifest["gpu"] == "nvidia-rtx3080-ti",
-        repr((activated_gpus, placed_manifest)))
+for label, held_fn in (
+  ("non-local VRAM usage on primary", lambda g: 0.0),
+  ("local-held VRAM on primary", held_on_primary),
+):
+  activated_gpus.clear()
+  with (patch.object(a, "load_catalog", return_value=dual_nv_cat),
+        patch.object(a, "machine_profile", return_value=dual_nv_profile),
+        patch.object(a, "free_memory", side_effect=dual_nv_free(busy_primary_vram)),
+        patch.object(a, "local_held_vram_gib", side_effect=held_fn),
+        patch.object(a, "reclaim_page_cache"),
+        patch.object(a, "preflight"),
+        patch.object(a, "build_artifacts", return_value=([], {"model": "model.gguf"})),
+        patch.object(a, "materialize", return_value="a" * 16),
+        patch.object(a, "ensure_image"),
+        patch.object(a, "ensure_key", return_value="test-key"),
+        patch.object(a, "unit_active", return_value=False),
+        patch.object(a, "activate", side_effect=record_activate),
+        patch.object(a, "refresh_list_cache"),
+        patch.object(a, "write_status"),
+        patch.object(a, "prune_filesets"),
+        patch.object(a.time, "sleep")):
+    use_rc = a.cmd_use(["dual-image"])
+    placed_manifest = a.load_model("dual-image")
+    Path(a.model_manifest_path("dual-image")).unlink(missing_ok=True)
+    check(f"cmd_use without --gpu activates on the secondary discrete card ({label})",
+          use_rc == 0
+          and activated_gpus == [("dual-image", "nvidia-rtx3080-ti", 8, "GPU-3080TI", ["AddDevice=nvidia.com/gpu=GPU-3080TI"])]
+          and placed_manifest is not None and placed_manifest["gpu"] == "nvidia-rtx3080-ti"
+          and not placed_manifest.get("unchecked"),
+          repr((activated_gpus, placed_manifest)))
 
 with (patch.object(a, "load_catalog", return_value=dual_nv_cat),
       patch.object(a, "machine_profile", return_value=dual_nv_profile),

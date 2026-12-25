@@ -824,28 +824,36 @@ def choose_gpu(profile, family=None):
 
 def _pick_discrete_gpu(profile, recipe, candidates, ctx=None, room_cache=None):
   """Choose among multiple compatible discrete GPUs that statically fit `recipe`:
-  prefer the highest-ranked card that fits a variant in its current VRAM room
-  (free VRAM plus VRAM held by local models), falling back to another compatible
-  discrete card when the primary card lacks room."""
+  prefer a card whose selected variant fits in currently free VRAM (so it can
+  start without stopping other local models), falling back to cards that fit in
+  reclaimable room (free VRAM plus VRAM held by local models), then to the
+  highest-ranked card."""
   if len(candidates) < 2:
     return max(candidates, key=gpu_rank)
   ranked = ordered_variants(recipe, candidates[0])
   order = {id(v): len(ranked) - i for i, v in enumerate(ranked)}
   allow_shorter = ctx is None
-  roomy = []
+  free_fit = []
+  reclaimable_fit = []
   for gpu in candidates:
     variant, _ = pick_variant(recipe, profile, gpu, ctx)
     if variant is None:
       continue
     if variant["peak_gpu_gib"] <= 0:
-      chosen = variant
+      free_fit.append((order.get(id(variant), 0), gpu_rank(gpu), gpu))
+      continue
+    free_vram, room = _gpu_vram_room(gpu, room_cache)
+    chosen = _roomy_variant(recipe, variant, profile, gpu, room, allow_shorter=allow_shorter)
+    if chosen is None:
+      continue
+    entry = (order.get(id(chosen), 0), gpu_rank(gpu), gpu)
+    if chosen["peak_gpu_gib"] <= free_vram:
+      free_fit.append(entry)
     else:
-      room = _gpu_room_gib(gpu, room_cache)
-      chosen = _roomy_variant(recipe, variant, profile, gpu, room, allow_shorter=allow_shorter)
-    if chosen is not None:
-      roomy.append((order.get(id(chosen), 0), gpu_rank(gpu), gpu))
-  if roomy:
-    return max(roomy, key=lambda item: (item[0], item[1]))[2]
+      reclaimable_fit.append(entry)
+  pool = free_fit or reclaimable_fit
+  if pool:
+    return max(pool, key=lambda item: (item[0], item[1]))[2]
   return max(candidates, key=gpu_rank)
 
 
@@ -1976,15 +1984,22 @@ def _gpu_room_key(gpu):
   return (gpu.get("family"), gpu.get("nvidia_uuid"), gpu.get("nvidia_index"), gpu.get("pdev"), gpu.get("render_node"))
 
 
-def _gpu_room_gib(gpu, room_cache=None):
-  """VRAM a discrete card can give a local model: free VRAM plus what local models hold."""
+def _gpu_vram_room(gpu, room_cache=None):
+  """(free_vram, room) for a discrete card: currently free VRAM and reclaimable room
+  (free VRAM plus what local models hold)."""
   key = _gpu_room_key(gpu)
   if room_cache is not None and key in room_cache:
     return room_cache[key]
-  room = free_memory(gpu)[1] + local_held_vram_gib(gpu)
+  free_vram = free_memory(gpu)[1]
+  pair = (free_vram, free_vram + local_held_vram_gib(gpu))
   if room_cache is not None:
-    room_cache[key] = room
-  return room
+    room_cache[key] = pair
+  return pair
+
+
+def _gpu_room_gib(gpu, room_cache=None):
+  """VRAM a discrete card can give a local model: free VRAM plus what local models hold."""
+  return _gpu_vram_room(gpu, room_cache)[1]
 
 
 def _roomy_variant(recipe, variant, profile, gpu, room, *, allow_shorter=False):
@@ -2003,7 +2018,7 @@ def _roomy_variant(recipe, variant, profile, gpu, room, *, allow_shorter=False):
   return None
 
 
-def roomy_variant(recipe, variant, profile, gpu, *, allow_shorter=False):
+def roomy_variant(recipe, variant, profile, gpu, *, allow_shorter=False, _room_cache=None):
   """The variant to set up on a discrete card that something besides local models shares, such
   as the desktop it drives. Fit goes by the card's size, so the largest variant can fit a card
   and never what the desktop leaves of it: a 15 GiB variant on a 16 GB card whose desktop holds
@@ -2011,7 +2026,7 @@ def roomy_variant(recipe, variant, profile, gpu, *, allow_shorter=False):
   can give. An explicitly requested context can only use variants at that context."""
   if not discrete_gpu(gpu) or variant["peak_gpu_gib"] <= 0:
     return variant
-  return _roomy_variant(recipe, variant, profile, gpu, _gpu_room_gib(gpu), allow_shorter=allow_shorter) or variant
+  return _roomy_variant(recipe, variant, profile, gpu, _gpu_room_gib(gpu, _room_cache), allow_shorter=allow_shorter) or variant
 
 
 def class_recipes(entry, field, language="en"):
@@ -2159,7 +2174,7 @@ def recipe_listing(catalog, profile, running=(), experimental=False, retired=Fal
         own = recipe_gpu(profile, recipe, runtime=runtime, _room_cache=room_cache)
         variant, reason = compatibility(catalog, rid, profile, own)
         if variant is not None and _gpu_room_key(own) in room_cache:
-          variant = _roomy_variant(recipe, variant, profile, own, room_cache[_gpu_room_key(own)], allow_shorter=True) or variant
+          variant = _roomy_variant(recipe, variant, profile, own, _gpu_room_gib(own, room_cache), allow_shorter=True) or variant
       except LocalError as error:
         own, variant, reason = None, None, str(error)
     else:
@@ -5190,17 +5205,19 @@ def cmd_use(argv):
     return 2
   if args.kind is not None and args.target != "best":
     raise LocalError(f"A kind goes with best: omarchy models use best {args.kind}")
+  room_cache = {}
   if args.target == "best":
     best_ctx = args.ctx if args.kind in ("text", "voice-brain") else None
     rid, variant, skipped, gpu = resolve_best(
-      catalog, profile, gpu, best_ctx, field=BEST_USES[args.kind], language=args.language or "en")
+      catalog, profile, gpu, best_ctx, field=BEST_USES[args.kind], language=args.language or "en",
+      _room_cache=room_cache)
     for skipped_id, reason in skipped:
       say(f"Skipping {skipped_id}: {reason}")
     say(f"Best {args.kind} model for this machine ({gpu['family']}, {gpu_memory_label(profile, gpu)}): {rid}")
   else:
     rid = args.target
     recipe = _lookup_recipe(catalog, rid)
-    gpu = recipe_gpu(profile, recipe, args.gpu, catalog.runtimes.get(recipe.get("runtime")), args.ctx)
+    gpu = recipe_gpu(profile, recipe, args.gpu, catalog.runtimes.get(recipe.get("runtime")), args.ctx, _room_cache=room_cache)
     variant, reason = compatibility(catalog, rid, profile, gpu, args.ctx)
     if variant is None:
       raise LocalError(f"{rid} can't run on this machine: {reason}")
@@ -5208,7 +5225,8 @@ def cmd_use(argv):
       say(f"{rid} is experimental: kept for trying, and not recommended for any machine")
     elif recipe.get("retired"):
       say(f"{rid} is retired: no longer offered or recommended, and kept so a setup of it keeps working")
-  roomy = variant if args.for_voice else roomy_variant(catalog.recipes[rid], variant, profile, gpu, allow_shorter=args.ctx is None)
+  roomy = variant if args.for_voice else roomy_variant(
+    catalog.recipes[rid], variant, profile, gpu, allow_shorter=args.ctx is None, _room_cache=room_cache)
   if roomy is not variant:
     context = f" with a {roomy['ctx']:,}-token context" if roomy.get("ctx") != variant.get("ctx") else ""
     say(f"Its largest setup needs {variant['peak_gpu_gib']:g} GiB of GPU memory. "
