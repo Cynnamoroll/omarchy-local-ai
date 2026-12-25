@@ -2144,6 +2144,10 @@ check("only the key can map a file argument", any("only the key" in error for er
 override_keyfile = dict(recipe, server={"args": ["--api-key-file=/models/other"]})
 check("recipe args cannot override the key file", any("is set by Omarchy" in error for error in a.validate_recipe("model", override_keyfile, {"server": keyfile})))
 check("a new warm-up is an update", update_for(recipe, dict(runtime, warmup={"prompts": 1, "pieces": 20000})) == {"image": False, "weights": False, "settings": True, "download_bytes": None})
+lighter = dict(manifest["variant"], peak_ram_gib=manifest["variant"]["peak_ram_gib"] - 1)
+with patch.object(a, "choose_gpu", return_value=gpu), patch.object(a, "compatibility", return_value=(lighter, "")):
+  check("a variant that now asks for less memory is an update",
+        a.pending_update(manifest, SimpleNamespace(recipes={"current": recipe}, runtimes={recipe["runtime"]: runtime}), profile)["settings"])
 check("a recipe the catalog dropped has no update", a.pending_update(manifest, SimpleNamespace(recipes={}, runtimes={}), profile) is None)
 # A variant set up for the room a shared card had is kept: the larger one the catalog picks is no
 # update, until the recipe stops listing the one that was set up.
