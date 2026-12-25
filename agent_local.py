@@ -1982,8 +1982,11 @@ def roomiest_card(catalog, rid, profile, gpu, ctx=None):
   if gpu not in cards or len(cards) < 2:
     return gpu
   manifest = load_model(rid)
-  if manifest and manifest_gpu(profile, manifest) in cards:
-    return manifest_gpu(profile, manifest)
+  try:
+    if manifest and (current := manifest_gpu(profile, manifest)) in cards:
+      return current
+  except LocalError:
+    pass  # That card is gone, and no other of its family is here.
   variants = [v for v in ordered_variants(catalog.recipes[rid], gpu) if not ctx or v.get("ctx") == ctx]
 
   def room(card):

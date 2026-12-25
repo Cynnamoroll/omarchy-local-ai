@@ -300,6 +300,8 @@ check("a card free now beats one that local models would have to leave, which be
       and card_placed({"GPU-big": 6.0, "GPU-small": 6.0}) == "GPU-big")
 check("a model set up on a card stays there when set up again",
       card_placed({"GPU-big": 6.0, "GPU-small": 11.6}, manifest={"gpu": "nvidia-rtx4090", "gpu_device": "GPU-big"}) == "GPU-big")
+check("a model whose card is gone goes to the card with room",
+      card_placed({"GPU-big": 6.0, "GPU-small": 11.6}, manifest={"gpu": "nvidia-rtx5090", "gpu_device": "GPU-gone"}) == "GPU-small")
 twins = dict(two_cards, gpus=[nv_big, nv_twin])
 check("two cards of one family are told apart by id, and a replaced card gives way to its family",
       card_placed({"GPU-big": 6.0, "GPU-twin": 20.0}, cards=twins) == "GPU-twin" and a.choose_gpu(twins, "GPU-twin") is nv_twin
