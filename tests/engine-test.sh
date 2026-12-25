@@ -1710,7 +1710,8 @@ with patch.object(a.subprocess, "run", side_effect=fake_prepare), patch.object(a
      patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None), \
      patch.object(a, "peer_data_dir", return_value=peer_data):
   a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"})
-prepares = [argv for argv in ran if any(word == "prep" or " prep " in word for word in argv)]
+# Rank 0 prepares in the background, so the two come in either order.
+prepares = sorted((argv for argv in ran if any(word == "prep" or " prep " in word for word in argv)), key=lambda argv: argv[0] != "podman")
 check("prepare runs for rank 0 here and rank 1 on the peer, without network",
       len(prepares) == 2 and prepares[0][-3:] == ["prep", "0", "2"] and "none" in prepares[0]
       and "prep 1 2" in " ".join(prepares[1]) and "--network none" in " ".join(prepares[1]), repr(prepares))
@@ -1718,6 +1719,90 @@ with patch.object(a.subprocess, "run", side_effect=lambda argv, **k: SimpleNames
      patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None), \
      patch.object(a, "peer_data_dir", return_value=peer_data):
   raises("a failed prepare stops the setup", lambda: a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"}), "Preparing rank 0")
+# Both ranks prepare at once: rank 0's is still running when rank 1's starts, and rank 1 failing stops it.
+def pair_run(fail=False):
+  order, release = [], threading.Event()
+  def run(argv, **kwargs):
+    if argv[:3] == ["podman", "run", "--rm"]:
+      release.wait(20)
+      order.append("rank 0 ends")
+    if argv[:3] == ["podman", "rm", "-f"]:
+      order.append("rank 0 stopped")
+      release.set()
+    if " prep 1 2" in " ".join(argv):
+      order.append("rank 1")
+      if fail:
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+      release.set()
+    return SimpleNamespace(returncode=0, stdout="f" * 64 + "\n", stderr="")
+  with patch.object(a.subprocess, "run", side_effect=run), patch.object(a.subprocess, "Popen"), patch.object(a, "peer_data_dir", return_value=peer_data), \
+       patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")), patch.object(a, "load_installing", return_value=None):
+    try:
+      a.pair_setup("paired", {"fileset": "e" * 16}, pair_rt, {"peer": "10.99.1.2", "host": "spark2", "home": "/home/bob"})
+    except a.LocalError as raised:
+      order.append(str(raised))
+  return order
+order = pair_run()
+check("rank 1 prepares while rank 0 still does, and setup waits for both", order == ["rank 1", "rank 0 ends"], repr(order))
+order = pair_run(fail=True)
+check("rank 1 failing stops rank 0", order == ["rank 1", "rank 0 stopped", "rank 0 ends", "Preparing rank 1 on spark2 failed"], repr(order))
+# The peer gets each large file in an rsync of its own, then one rsync for the rest, whose failure is the one that counts.
+base = Path(a.data_dir(), "models", "copy it")
+(base / "model").mkdir(parents=True)
+for i in range(20):
+  with open(base / "model" / f"m {i}", "wb") as handle:
+    handle.truncate(2**28 + 1)
+(base / "model" / "config.json").write_text("{}")
+far = Path(tempfile.mkdtemp())
+stand_in = far / "rsync"
+stand_in.write_text("""#!/bin/bash
+printf '%s\\n' "$@" > "$(mktemp "$0.XXXXXX")"
+[[ ! -e $0-fail ]]
+""")
+stand_in.chmod(0o755)
+copy_files = lambda: a.pair_copy(pair_rt, {"peer": "10.99.1.2", "host": "spark2"}, "id", str(base), "/there", "/rank1")
+with patch.dict(os.environ, PATH=f"{far}:{os.environ['PATH']}"), patch.object(a, "pair_ssh", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+  copy_files()
+  calls = [path.read_text().splitlines() for path in far.glob("rsync.*")]
+  large = sorted(call[-2] for call in calls if "--relative" in call)
+  check("each large file goes to the peer by itself", large == sorted(f"./model/m {i}" for i in range(20)) and all(call[-1] == "10.99.1.2:/there/" for call in calls), repr(large))
+  check("and one more rsync settles the rest", [call[-2] for call in calls if "--delete" in call] == [f"{base}/"] and len(calls) == 21)
+  (far / "rsync-fail").touch()
+  raises("a copy that fails stops the setup", copy_files, "Copying the model files")
+# An update starts from what the setup before it prepared at the runtime's keep paths, without touching that setup.
+base = Path(a.data_dir(), "models", "carry")
+def generation(name, **files):
+  for path, data in files.items():
+    path = base / name / path.replace("__", "/")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+large = b"w" * 2**20
+generation(f"{'e' * 16}.old.rank0", engram__table=large, engram__ready=b"", weights__key__L0=large, weights__key__manifest=b"m", other__file=large)
+generation(f"{'e' * 16}.old.rank1", engram__table=b"rank 1")
+generation(f"{'d' * 16}.old.rank0", engram__table=b"other weights", extra__file=b"x")
+new = base / f"{'e' * 16}.new.rank0"
+(new / "weights").mkdir(parents=True)
+(new / "weights" / "mine").write_text("kept")
+scope = {}
+exec(a.FABRIC_SIDE, scope)
+carried = scope["carry_prepared"](str(base), "e" * 16, new.name, 0, ["engram", "weights", "extra"])
+old = base / f"{'e' * 16}.old.rank0"
+check("an update carries over the same file set's and rank's prepared files", carried == ["engram"] and sorted(p.name for p in new.iterdir()) == ["engram", "weights"] and (new / "engram" / "ready").exists(), repr(carried))
+check("carried files take no disk", (new / "engram" / "table").samefile(old / "engram" / "table"))
+check("what the new generation has already stays", [p.name for p in (new / "weights").iterdir()] == ["mine"])
+shutil.rmtree(old)
+check("removing the setup before leaves the carried files whole", (new / "engram" / "table").read_bytes() == large)
+check("a first setup has nothing to carry over", a.carry_prepared(str(base / "none"), "e" * 16, "x", 0, ["engram"]) == [])
+keeping = dict(pair_rt, pair=dict(pair_rt["pair"], keep=["engram", ".cache/digests"]))
+check("a paired runtime may keep prepared paths across updates", not a.validate_runtime("pair", keeping), "\n".join(a.validate_runtime("pair", keeping)))
+for name, value in (("outside the rank's folder", ["../other"]), ("that isn't a list", "engram"), ("that's empty", []), ("of numbers", [1])):
+  check(f"a keep list {name} is rejected", any("pair.keep" in e for e in a.validate_runtime("pair", dict(keeping, pair=dict(keeping["pair"], keep=value)))))
+check("a runtime with nothing prepared keeps nothing", any("pair.keep" in e for e in a.validate_runtime("pair", dict(keeping, pair={k: v for k, v in keeping["pair"].items() if k != "prepare"}))))
+with patch.object(a, "carry_prepared", return_value=["engram"]) as mine, patch.object(a, "pair_python", return_value=[]) as theirs:
+  a.carry_pair("paired", "e" * 16, keeping, "10.99.1.2", peer_data)
+  a.carry_pair("paired", "e" * 16, pair_rt, "10.99.1.2", peer_data)
+check("both ranks carry over their own, only when the runtime keeps something", mine.call_count == theirs.call_count == 1 and mine.call_args.args[3] == 0
+      and f"{peer_data}/models/paired" in theirs.call_args.args[1] and a.rank_folder("e" * 16, 1, keeping) in theirs.call_args.args[1], repr(theirs.call_args))
 # Disk for the prepared files is checked on both Sparks before anything is written, and
 # prepare containers carry names remove can stop.
 big = dict(pair_rt, pair=dict(pair_rt["pair"], prepared_gib=100))

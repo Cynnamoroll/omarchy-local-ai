@@ -2,18 +2,29 @@
 # One rank's share of Engram's tables as the engine reads them: 264-byte rows (a row's values beside its scales) packed
 # from the base release's last two shards into /prepared/engram, about 95 GiB. Everything else a rank reads besides the
 # checkpoint is in the image. omarchy-local-ai runs it once per rank, file set and image, without network or GPU:
-# /models holds engram/ (the shards, their index and config), read-only. Safe to re-run: a finished pack is kept.
+# /models holds engram/ (the shards, their index and config), read-only. Safe to re-run: a finished pack is kept if a
+# sample of it still reads right, as it may come from an earlier image.
 #   prepare <rank> <world>
 set -euo pipefail
 rank=${1:?rank} world=${2:?world} src=/models/engram out=/prepared
 [[ "$rank" =~ ^[0-9]+$ && "$world" =~ ^[1-9][0-9]*$ ]] && (( rank < world )) || { echo "prepare: bad rank $rank of $world" >&2; exit 2; }
-if [[ ! -f $out/engram/.ready ]]; then
-  [[ -f $src/config.json ]] || { echo "prepare: no Engram shards at $src" >&2; exit 1; }
-  echo "prepare: packing rank $rank's Engram tables (95 GiB, a few minutes)"
-  rm -rf "$out/engram.new" "$out/engram" && mkdir -p "$out/engram.new"
-  tf-dsv41-engram-pack pack "$src" "$out/engram.new" --rank "$rank" --world "$world"
-  # A sample of rows, read back through the server's reader, against the release's own bytes.
-  tf-dsv41-engram-pack verify "$src" "$out/engram.new" --samples 20000 --rank "$rank" --world "$world"
-  touch "$out/engram.new/.ready" && mv "$out/engram.new" "$out/engram"
+[[ -f $src/config.json ]] || { echo "prepare: no Engram shards at $src" >&2; exit 1; }
+# A sample of every table's rows, read back through this image's own reader, against the release's bytes.
+verify() { tf-dsv41-engram-pack verify "$src" "$1" --samples 20000 --rank "$rank" --world "$world"; }
+if [[ -f $out/engram/.ready ]] && verify "$out/engram"; then
+  echo "prepare: rank $rank of $world ready, with the tables it had"
+  exit 0
 fi
+echo "prepare: packing rank $rank's Engram tables (95 GiB, a few minutes)"
+new=$out/engram.new
+rm -rf "$new" "$out/engram" && mkdir -p "$new"
+# A layer's table each, at once: one packer waits for its reads and writes in turn.
+pack() { tf-dsv41-engram-pack pack "$src" "$new/$1" --layers "$1" --samples 1000 --rank "$rank" --world "$world"; }
+pack 1 &
+pack 14
+wait $!
+mv "$new"/*/engram-l*.bin "$new/" && rm -r "$new/1" "$new/14"
+tf-dsv41-engram-pack manifest "$src" "$new"
+verify "$new"
+touch "$new/.ready" && mv "$new" "$out/engram"
 echo "prepare: rank $rank of $world ready"
