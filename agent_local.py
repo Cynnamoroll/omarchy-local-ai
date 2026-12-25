@@ -920,7 +920,7 @@ def pair_ssh_argv(tty=False):
 # IPv4 RoCE v2 GID at the same index, the link's own first: a Spark's QSFP port is two PCIe
 # links, each its own netdev and rail. Standard library only, so it runs unchanged on the peer.
 FABRIC_SIDE = r'''
-import ipaddress, json, os, subprocess
+import ipaddress, json, os, shutil, subprocess
 def fabric_side(peer):
   route = subprocess.run(["ip", "-o", "-4", "route", "get", peer], capture_output=True, text=True).stdout.split()
   if "dev" not in route or "src" not in route:
@@ -955,6 +955,22 @@ def fabric_side(peer):
     except OSError:
       return []
   return {"addr": src, "dev": dev, "hca": hca, "gid": gid, "hcas": hcas, "devs": [d for h in hcas for d in netdevs(h)]}
+def carry_prepared(base, fileset, folder, rank, keep):
+  """Gives a new generation's rank folder what the one before it holds at the paths in keep, as hard links: they
+  take no disk, and removing either generation leaves the other whole."""
+  others = [name for name in (os.listdir(base) if os.path.isdir(base) else [])
+            if name != folder and name.startswith(fileset + ".") and name.endswith(f".rank{rank}")]
+  carried = []
+  for path in keep:
+    dest = os.path.join(base, folder, path)
+    sources = [source for source in (os.path.join(base, name, path) for name in others) if os.path.isdir(source)]
+    if os.path.exists(dest) or not sources:
+      continue
+    shutil.rmtree(dest + ".carry", ignore_errors=True)
+    shutil.copytree(max(sources, key=os.path.getmtime), dest + ".carry", copy_function=os.link)
+    os.rename(dest + ".carry", dest)
+    carried.append(path)
+  return carried
 def drop_cache(root, marker):
   """Drops the page cache of every file under root's directories whose name holds marker."""
   for top in (os.listdir(root) if os.path.isdir(root) else []):
@@ -1020,6 +1036,7 @@ def data_dir():
 _FABRIC_SCOPE = {}
 exec(FABRIC_SIDE, _FABRIC_SCOPE)
 gpu_reclaim = _FABRIC_SCOPE["gpu_reclaim"]
+carry_prepared = _FABRIC_SCOPE["carry_prepared"]
 
 
 def _fabric(peer):
@@ -1355,6 +1372,16 @@ def validate_pair_runtime(where, runtime, run):
   prepared = pair.get("prepared_gib")
   if prepared is not None and not (isinstance(prepared, (int, float)) and prepared > 0):
     errors.append(f"{where}.pair.prepared_gib: must be a positive number of GiB")
+  keep = pair.get("keep")
+  if keep is not None:
+    if not isinstance(keep, list) or not keep or "prepare" not in pair:
+      errors.append(f"{where}.pair.keep: must be a non-empty list of paths, beside a prepare command")
+    else:
+      for index, path in enumerate(keep):
+        if not isinstance(path, str) or not path:
+          errors.append(f"{where}.pair.keep[{index}]: must be a path in a rank's folder")
+        else:
+          _safe_relpath(path, f"{where}.pair.keep[{index}]", errors)
   for name in ("prepare", "worker"):
     command = pair.get(name)
     if command is None:
@@ -4340,9 +4367,20 @@ def check_pair_disk(rid, manifest, runtime, pair, peer_data):
   return local_rank, target, peer_rank
 
 
+def carry_pair(rid, fileset, runtime, peer, peer_data):
+  """An update's first setup starts from what the setup before it prepared, on both machines."""
+  keep = runtime["pair"].get("keep")
+  if not keep:
+    return
+  here = carry_prepared(os.path.join(data_dir(), "models", rid), fileset, rank_folder(fileset, 0, runtime), 0, keep)
+  there = pair_python(peer, f"carry_prepared({os.path.join(peer_data, 'models', rid)!r}, {fileset!r}, {rank_folder(fileset, 1, runtime)!r}, 1, {list(keep)!r})", timeout=120)
+  if here or there:
+    say("Keeping what the current setup already prepared")
+
+
 def pair_setup(rid, manifest, runtime, pair):
-  """Everything both ranks read before the first start: rank 0's prepared inputs here, then the
-  image, the file set and rank 1's prepared inputs on the peer."""
+  """Everything both ranks read before the first start: the image and the file set on the peer, and
+  each rank's prepared inputs, made on both machines at once."""
   fileset = manifest["fileset"]
   models = fileset_dir(rid, fileset)
   inspect = subprocess.run(["podman", "image", "inspect", "--format", "{{.Id}}", runtime["image"]], capture_output=True, text=True)
@@ -4354,11 +4392,31 @@ def pair_setup(rid, manifest, runtime, pair):
   if load_installing(rid) is not None:
     update_installing(rid, pair=manifest["pair"])
   peer = pair["peer"]
+  peer_data = peer_data_dir(pair)
+  carry_pair(rid, fileset, runtime, peer, peer_data)
+  local_rank, target, peer_rank = check_pair_disk(rid, manifest, runtime, pair, peer_data)
+  if not runtime["pair"].get("prepare"):
+    pair_copy(runtime, pair, ident, models, target, peer_rank)
+    return
+  say("Preparing rank 0's inputs here, while the peer gets its files (minutes the first time)")
+  with concurrent.futures.ThreadPoolExecutor(1) as pool:
+    head = pool.submit(run_prepare, rid, models, local_rank, runtime, prepare_command(runtime, 0), "Preparing rank 0")
+    try:
+      pair_copy(runtime, pair, ident, models, target, peer_rank)
+      say(f"Preparing rank 1's inputs on {pair['host']}")
+      command = shlex.join(["podman", "run", "--rm", "--name", prepare_name(rid, 1), "--network", "none", *RANK_CONTAINER,
+                            "-v", f"{target}:/models:ro", "-v", f"{peer_rank}:/prepared", ident, *prepare_command(runtime, 1)])
+      stream(pair_ssh_argv() + [peer, command], f"Preparing rank 1 on {pair['host']}")
+    except BaseException:
+      subprocess.run(["podman", "rm", "-f", prepare_name(rid, 0)], capture_output=True)
+      raise
+    head.result()
+
+
+def pair_copy(runtime, pair, ident, models, target, peer_rank):
+  """The image and the file set on the peer, over the link, and an empty folder for its rank."""
+  peer = pair["peer"]
   q = shlex.quote
-  local_rank, target, peer_rank = check_pair_disk(rid, manifest, runtime, pair, peer_data_dir(pair))
-  if runtime["pair"].get("prepare"):
-    say("Preparing rank 0's inputs here (minutes the first time)")
-    run_prepare(rid, models, local_rank, runtime, prepare_command(runtime, 0), "Preparing rank 0")
   if pair_ssh(peer, f"podman image exists {q(ident)}", check=False).returncode != 0:
     say(f"Copying the runtime image to {pair['host']} over the link")
     save = subprocess.Popen(["podman", "save", runtime["image"]], stdout=subprocess.PIPE)
@@ -4369,15 +4427,15 @@ def pair_setup(rid, manifest, runtime, pair):
     pair_ssh(peer, f"podman image exists {q(ident)}")
   say(f"Copying the model files to {pair['host']} over the link (only what it lacks)")
   pair_ssh(peer, f"mkdir -p {q(target)}")
-  stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive",
-          "-e", shlex.join(pair_ssh_argv() + ["-o", "Compression=no", "-c", "aes128-gcm@openssh.com"]),
+  ssh = shlex.join(pair_ssh_argv() + ["-o", "Compression=no", "-c", "aes128-gcm@openssh.com"])
+  # The large files eight at a time, as one SSH stream encrypts only about 1 GB/s. The rsync after it copies the
+  # rest, anything that failed here, and removes what the file set doesn't hold.
+  subprocess.run(["bash", "-c", """cd "$1" && find . -type f -size +256M -print0 |
+    xargs -0 -P 8 -I{} rsync -a --partial --relative --omit-dir-times --out-format="  sending %n" -e "$2" {} "$3" """,
+                  "copy", models, ssh, f"{peer}:{target}/"], stdin=subprocess.DEVNULL)
+  stream(["rsync", "-a", "--partial", "--delete", "--info=progress2", "--no-inc-recursive", "-e", ssh,
           f"{models}/", f"{peer}:{target}/"], f"Copying the model files to {pair['host']}")
   pair_ssh(peer, f"mkdir -p {q(peer_rank)}")
-  if runtime["pair"].get("prepare"):
-    say(f"Preparing rank 1's inputs on {pair['host']}")
-    command = shlex.join(["podman", "run", "--rm", "--name", prepare_name(rid, 1), "--network", "none", *RANK_CONTAINER,
-                          "-v", f"{target}:/models:ro", "-v", f"{peer_rank}:/prepared", ident, *prepare_command(runtime, 1)])
-    stream(pair_ssh_argv() + [peer, command], f"Preparing rank 1 on {pair['host']}")
 
 
 def _placeholders(text, values):
